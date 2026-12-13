@@ -1,0 +1,311 @@
+import {
+  bearer,
+  check,
+  digest,
+  encode,
+  Fault,
+  json,
+  key64,
+  limited,
+  name,
+  owner,
+  parse,
+  random,
+  scopes,
+  Store,
+  str,
+  type Env,
+  type Principal,
+  type Row,
+} from './core.ts'
+
+export const resourcePath = '/.well-known/oauth-protected-resource'
+export function metadata(origin: string, path: string) {
+  if (path === resourcePath || path === resourcePath + '/mcp') {
+    return json({
+      resource: origin + '/mcp',
+      authorization_servers: [origin],
+      scopes_supported: scopes,
+      bearer_methods_supported: ['header'],
+    })
+  }
+  if (path === '/.well-known/oauth-authorization-server') {
+    return json({
+      issuer: origin,
+      authorization_endpoint: origin + '/oauth/authorize',
+      token_endpoint: origin + '/oauth/token',
+      registration_endpoint: origin + '/oauth/register',
+      revocation_endpoint: origin + '/oauth/revoke',
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_basic', 'client_secret_post'],
+      code_challenge_methods_supported: ['S256'],
+      scopes_supported: scopes,
+    })
+  }
+}
+export function permissions(value: unknown) {
+  const granted = [...new Set(str(value, 256).trim().split(/\s+/))]
+  check(granted.length && granted.every((s) => scopes.includes(s)), 'invalid_scope')
+  return granted.join(' ')
+}
+export async function authenticate(db: Store, req: Request): Promise<Principal | null> {
+  const token = bearer(req)
+  if (!token) return null
+  const cred = await db.one(
+    `SELECT agent,scopes,last_seen FROM credentials JOIN agents ON agent=id
+    WHERE hash=? AND enabled=1 AND (kind='static' OR (kind='access' AND audience=?))
+    AND (expires IS NULL OR expires>?)`,
+    await digest(token),
+    new URL(req.url).origin + '/mcp',
+    Date.now(),
+  )
+  if (!cred) return null
+  if (!cred.last_seen || Date.now() - cred.last_seen >= 30000)
+    await db.sql('UPDATE agents SET last_seen=? WHERE id=?', Date.now(), cred.agent).run()
+  return { id: cred.agent, scopes: cred.scopes.split(' ') }
+}
+export function redirectURI(value: unknown) {
+  const uri = str(value, 1500)
+  let parsed: URL
+  try {
+    parsed = new URL(uri)
+  } catch {
+    throw new Fault('invalid_redirect_uri')
+  }
+  check(
+    parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      !uri.includes('#') &&
+      !/[\s\\]/.test(uri),
+    'invalid_redirect_uri',
+  )
+  return uri
+}
+
+// Dynamic clients use signed, self-contained registrations, so unauthenticated
+// registration cannot fill D1. Consent still requires the owner's explicit approval.
+async function sign(env: Env, payload: string) {
+  check(env.ADMIN_TOKEN?.length >= 32, 'Owner key missing', 503)
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encode(env.ADMIN_TOKEN),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  return key64(await crypto.subtle.sign('HMAC', key, encode('client:' + payload)))
+}
+async function clientInfo(db: Store, env: Env, id: string): Promise<Row> {
+  if (id.startsWith('dcr.')) {
+    const [, data, signature, ...rest] = id.split('.')
+    check(!rest.length && signature === (await sign(env, data)), 'invalid_client')
+    const bytes = Uint8Array.from(atob(data.replaceAll('-', '+').replaceAll('_', '/')), (c) =>
+      c.charCodeAt(0),
+    )
+    return JSON.parse(new TextDecoder().decode(bytes))
+  }
+  const client = await db.one('SELECT * FROM clients WHERE id=?', id)
+  check(client, 'invalid_client')
+  return { ...client, redirects: JSON.parse(client.redirects) }
+}
+
+export async function oauth(req: Request, db: Store, env: Env) {
+  const { origin, pathname, searchParams } = new URL(req.url)
+  const resource = origin + '/mcp'
+  if (pathname === '/oauth/register' && req.method === 'POST') {
+    const body = await parse(req)
+    const method = body.token_endpoint_auth_method ?? 'none'
+    check(
+      ['none', 'client_secret_basic', 'client_secret_post'].includes(method),
+      'invalid_client_metadata',
+    )
+    check(
+      Array.isArray(body.redirect_uris) &&
+        body.redirect_uris.length > 0 &&
+        body.redirect_uris.length <= 5,
+      'invalid_redirect_uri',
+    )
+    const redirects = body.redirect_uris.map(redirectURI)
+    const label = str(body.client_name || 'Public connector', 100)
+    const secret = method === 'none' ? null : random()
+    const payload = key64(
+      encode(
+        JSON.stringify({
+          redirects,
+          label,
+          nonce: random(),
+          method,
+          secret_hash: secret ? await digest(secret) : null,
+        }),
+      ).buffer as ArrayBuffer,
+    )
+    check(payload.length < 3500, 'invalid_client_metadata')
+    return json(
+      {
+        client_id: 'dcr.' + payload + '.' + (await sign(env, payload)),
+        client_name: label,
+        redirect_uris: redirects,
+        ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}),
+        token_endpoint_auth_method: method,
+        response_types: ['code'],
+        grant_types: ['authorization_code', 'refresh_token'],
+      },
+      201,
+    )
+  }
+  if (pathname === '/oauth/consent') {
+    const p = searchParams
+    const client = str(p.get('client_id'), 4096)
+    const info = await clientInfo(db, env, client)
+    const redirect = redirectURI(p.get('redirect_uri'))
+    check(info.redirects.includes(redirect), 'invalid_redirect_uri')
+    check(
+      p.get('response_type') === 'code' &&
+        p.get('code_challenge_method') === 'S256' &&
+        /^[\w-]{43}$/.test(p.get('code_challenge') || ''),
+      'Authorization code with S256 PKCE required',
+    )
+    check(
+      !p.has('resource') || (p.getAll('resource').length === 1 && p.get('resource') === resource),
+      'invalid_target',
+    )
+    const scope = permissions(p.get('scope') || scopes.join(' '))
+    if (req.method === 'GET')
+      return json({ redirect, scope, label: info.label, dynamic: client.startsWith('dcr.') })
+    check(req.method === 'POST', 'Method not allowed', 405)
+    await owner(env, bearer(req))
+    const agent = name((await parse(req)).agent)
+    check(
+      await db.one('SELECT id FROM agents WHERE enabled=1 AND id=?', agent),
+      'Unknown or disabled agent',
+    )
+    const code = random()
+    await db.batch([
+      db.sql(
+        `INSERT INTO credentials(hash,agent,kind,scopes,expires,client,redirect,challenge,audience)
+      VALUES(?,?,'code',?,?,?,?,?,?)`,
+        await digest(code),
+        agent,
+        scope,
+        Date.now() + 90000,
+        client,
+        redirect,
+        p.get('code_challenge'),
+        resource,
+      ),
+      db.audit('owner', 'oauth.grant', agent),
+    ])
+    const url = new URL(redirect)
+    url.searchParams.set('code', code)
+    url.searchParams.set('iss', origin)
+    if (p.has('state')) url.searchParams.set('state', p.get('state')!)
+    return json({ location: url.href })
+  }
+  check(req.method === 'POST' && ['/oauth/token', '/oauth/revoke'].includes(pathname), 'Not found', 404)
+  const params = new URLSearchParams(await limited(req, 16384))
+  const p = Object.fromEntries(params)
+  let client = p.client_id,
+    secret = p.client_secret
+  const auth = req.headers.get('authorization')
+  if (auth?.startsWith('Basic ')) {
+    try {
+      const pair = atob(auth.slice(6)).split(':')
+      client = decodeURIComponent(pair[0])
+      secret = decodeURIComponent(pair[1])
+    } catch {
+      throw new Fault('invalid_client', 401)
+    }
+  }
+  const info = await clientInfo(db, env, str(client, 4096))
+  if (info.method === 'client_secret_basic') check(auth?.startsWith('Basic '), 'invalid_client', 401)
+  if (info.method === 'client_secret_post') check(!auth, 'invalid_client', 401)
+  check(
+    !info.secret_hash || (secret && (await digest(secret)) === info.secret_hash),
+    'invalid_client',
+    401,
+  )
+  if (pathname === '/oauth/revoke') {
+    await db
+      .sql(
+        'DELETE FROM credentials WHERE family IN (SELECT family FROM credentials WHERE client=? AND hash=? AND family IS NOT NULL)',
+        client,
+        await digest(str(p.token)),
+      )
+      .run()
+    return json({})
+  }
+  check(
+    !params.has('resource') || (params.getAll('resource').length === 1 && p.resource === resource),
+    'invalid_target',
+  )
+  const refresh = p.grant_type === 'refresh_token'
+  check(refresh || p.grant_type === 'authorization_code', 'unsupported_grant_type')
+  const hash = await digest(str(refresh ? p.refresh_token : p.code))
+  const now = Date.now()
+  const row = await db.one(
+    `SELECT * FROM credentials WHERE hash=? AND kind=? AND client=? AND expires>? AND audience=?
+    AND agent IN (SELECT id FROM agents WHERE enabled=1)`,
+    hash,
+    refresh ? 'refresh' : 'code',
+    client,
+    now,
+    resource,
+  )
+  check(row, 'invalid_grant')
+  if (row.used) {
+    await db.sql('DELETE FROM credentials WHERE family=?', row.family).run()
+    throw new Fault('invalid_grant')
+  }
+  if (!refresh) {
+    check(
+      row.redirect === p.redirect_uri &&
+        /^[A-Za-z0-9._~-]{43,128}$/.test(p.code_verifier || '') &&
+        (await digest(p.code_verifier)) === row.challenge,
+      'invalid_grant',
+    )
+  }
+  const scope = refresh && p.scope ? permissions(p.scope) : row.scopes
+  check(
+    scope.split(' ').every((s: string) => row.scopes.split(' ').includes(s)),
+    'invalid_scope',
+  )
+  const family = row.family || random()
+  const access = random(),
+    next = random()
+  const insert = `INSERT INTO credentials(hash,agent,kind,scopes,expires,client,family,audience) VALUES(?,?,?,?,?,?,?,?)`
+  await db.batch([
+    db.sql('UPDATE credentials SET used=1,family=? WHERE hash=?', family, hash),
+    db.sql(
+      insert,
+      await digest(access),
+      row.agent,
+      'access',
+      scope,
+      now + 3600000,
+      client,
+      family,
+      resource,
+    ),
+    db.sql(
+      insert,
+      await digest(next),
+      row.agent,
+      'refresh',
+      scope,
+      now + 30 * 86400000,
+      client,
+      family,
+      resource,
+    ),
+    db.sql('DELETE FROM credentials WHERE expires<=?', now),
+  ])
+  return json({
+    access_token: access,
+    refresh_token: next,
+    token_type: 'Bearer',
+    expires_in: 3600,
+    scope,
+  })
+}

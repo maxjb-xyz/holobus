@@ -1,0 +1,25 @@
+name = "holobus"
+main = "worker/index.ts"
+compatibility_date = "2026-02-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+workers_dev = true
+preview_urls = false
+
+[assets]
+directory = "./dashboard"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "holobus"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "./worker/migrations"
+
+[[durable_objects.bindings]]
+name = "BUS"
+class_name = "Bus"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Bus"]
