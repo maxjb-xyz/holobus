@@ -82,7 +82,10 @@ test('Grok header options, Hermes signature and OpenClaw token dialects', async 
   )
   assert.equal(
     grok.headers['X-Sign'],
-    'v2,' + createHmac('sha256', secret).update(grok.body).digest('base64'),
+    'v2,' +
+      createHmac('sha256', secret)
+        .update(grok.headers['X-Holobus-Timestamp'] + '.' + grok.body)
+        .digest('base64'),
   )
   verify(await prepare('hermes', configure('hermes', { url, secret }), 'msg_abc', pointer, 0))
   for (const header of ['x-openclaw-token', 'Authorization']) {
@@ -100,7 +103,12 @@ test('Events verifies endpoints, renews, signs pointer-only bursts, retries and 
   t.after(bus.close)
   const { api, add, routes, deliveries, rpc, tool } = bus
   const host = 'events.example.org'
-  const bot = await add('dots', { wake: 'events', config: { host } })
+  const bot = await add('dots', {
+    wake: 'events',
+    config: {
+      urls: ['/reject', '/redirect', '/oversized', '/retry'].map((path) => 'https://' + host + path),
+    },
+  })
   const a = await add('sender')
   await routes('sender', 'dots')
   const params = {
@@ -113,6 +121,15 @@ test('Events verifies endpoints, renews, signs pointer-only bursts, retries and 
   assert.equal((await rpc(bot, 'events/list')).result.events[0].name, params.name)
   assert.ok((await subscribe({ ...params.delivery, secret: 'whsec_bad' })).error)
   assert.ok((await subscribe({ ...params.delivery, url: 'https://other.example.org' })).error)
+  assert.equal(
+    (await subscribe({ ...params.delivery, url: 'https://' + host + '/other' })).error.code,
+    -32024,
+  )
+  assert.equal(
+    (await subscribe({ ...params.delivery, url: params.delivery.url + '?other=1' })).error.code,
+    -32024,
+  )
+  assert.equal(deliveries.length, 0)
   for (const path of ['/reject', '/redirect', '/oversized']) {
     assert.equal(
       (await subscribe({ ...params.delivery, url: 'https://' + host + path })).error.code,
@@ -165,7 +182,10 @@ test('Events verifies endpoints, renews, signs pointer-only bursts, retries and 
 test('private DNS is blocked and mailbox still works without a lease', async (t) => {
   const bus = await boot()
   t.after(bus.close)
-  const bot = await bus.add('hermes', { wake: 'events', config: { host: 'private.example.org' } })
+  const bot = await bus.add('hermes', {
+    wake: 'events',
+    config: { url: 'https://private.example.org/' },
+  })
   const event = await bus.rpc(bot, 'events/subscribe', {
     name: 'inbox.message',
     delivery: { mode: 'webhook', url: 'https://private.example.org/', secret },
@@ -192,10 +212,11 @@ test('ChatGPT profile advertises events and waits for owner to approve discovere
   const state = await bus.api('state')
   assert.equal(state.audit[0].target, 'callback.example.org')
   assert.ok(!JSON.stringify(state).includes('private-path'))
+  assert.equal((await bus.api('callback', { id: 'dot' })).url, params.delivery.url)
   await bus.api('edit', {
     id: 'dot',
     wake: 'events',
-    config: { ...config, host: 'callback.example.org' },
+    config: { ...config, url: params.delivery.url },
   })
   const subscription = await bus.rpc(bot, 'events/subscribe', params)
   assert.ok(subscription.result.id)

@@ -2,6 +2,9 @@ import { chromium } from 'playwright-core'
 import { existsSync, mkdirSync } from 'node:fs'
 import { boot, admin } from './runtime.mjs'
 import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
 const executablePath = [
   process.env.CHROME_PATH,
@@ -16,91 +19,319 @@ let browser
 const errors = []
 try {
   browser = await chromium.launch({ executablePath, headless: true })
-  const page = await browser.newPage({ viewport: { width: 1280, height: 820 } })
-  page.on('pageerror', (err) => errors.push(err.message))
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') errors.push(msg.text())
-  })
-  page.setDefaultTimeout(5000)
-  mkdirSync('dist', { recursive: true })
-  const shot = (name) => page.screenshot({ path: 'dist/' + name + '.png', fullPage: true })
-  const click = (name, root = page) => root.getByRole('button', { name, exact: true }).first().click()
-  const box = page.locator('dialog')
-  const fill = (name, value) => page.locator('[name="' + name + '"]').fill(value)
+
   const origin = (await bus.mf.ready).origin
+  const page = await browser.newPage({
+    viewport: { width: 1280, height: 820 },
+    reducedMotion: 'reduce',
+    permissions: ['clipboard-read', 'clipboard-write'],
+  })
+  page.setDefaultTimeout(6000)
+  const checkPage = (p) => {
+    p.on('pageerror', (err) => errors.push(err.message))
+    p.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text())
+    })
+  }
+  checkPage(page)
+  mkdirSync('dist', { recursive: true })
+  const box = page.locator('dialog')
+  const button = (name, root = page) => root.getByRole('button', { name, exact: true })
+  const click = (name, root) => button(name, root).first().click()
+  const fill = (name, value) => page.locator('[name="' + name + '"]').fill(value)
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  const fit = async () => {
+    const excess = await page.evaluate(() =>
+      [
+        document.documentElement,
+        ...document.querySelectorAll('dialog[open],main,form,.pair-slot,.setup-block,.panel'),
+      ]
+        .filter((n) => n.scrollWidth > n.clientWidth + 1)
+        .map((n) => [n.className, n.scrollWidth, n.clientWidth]),
+    )
+    assert.deepEqual(excess, [])
+  }
+  const shot = async (name) => {
+    await page.mouse.move(2, 1)
+    await page.evaluate(() => document.fonts.ready)
+    await fit()
+    await page.screenshot({ path: 'dist/' + name + '.png', fullPage: true })
+  }
+  const viewport = async (width, height) => {
+    await page.setViewportSize({ width, height })
+    await fit()
+  }
+  const login = async () => {
+    await page.goto(origin)
+    await page.locator('#login').waitFor()
+    await fill('token', admin)
+    await click('Open Holobus')
+  }
   await page.goto(origin)
   await page.locator('#login').waitFor()
   await shot('login')
+  await click('Where do I find it?')
+  await box.getByText('Deployed with Cloudflare').waitFor()
+  await page.keyboard.press('Escape')
+  await click('Show token')
+  assert.equal(await page.locator('[name=token]').getAttribute('type'), 'text')
+  await click('Hide token')
   await fill('token', admin)
-  await click('Unlock console')
-  await page.getByText('Live updates').waitFor()
+  await click('Open Holobus')
+  await page.locator('#pair').waitFor()
   await shot('new')
-  await click('Connect agent')
-  await fill('id', 'writer')
-  await fill('role', 'Technical writer')
-  await fill('ask_when', 'A draft needs polishing.')
+  await viewport(390, 844)
+  await shot('mobile')
+  await viewport(320, 700)
+  await click('Switch to light mode')
+  await shot('mobile-light')
+  await click('Choose first agent, ChatGPT')
+  await box.getByText('Hermes Agent').waitFor()
+  await fit()
+  await click('Hermes Agent', box)
+  await fill('id0', 'writer')
+  await fill('ask0', 'Polish a draft')
+  await click('Connection options for first agent')
+  await page.selectOption('select[name=wake]', 'hermes')
+  await fill('url', 'https://example.org/webhooks/holobus')
+  await fill('secret', 'whsec_' + Buffer.alloc(32, 7).toString('base64'))
+  await fit()
+  await click('Apply options')
+  await click('Choose second agent, Claude')
+  await click('OpenClaw', box)
+  await fill('id1', 'writer')
   await click('Create connection')
-  await box.getByText('Bearer token', { exact: true }).waitFor()
-  const writer = await box.locator('pre').first().textContent()
+  await page.getByText('Choose two different names').waitFor()
+  assert.equal((await bus.api('state')).agents.length, 0)
+  await fill('id1', 'analyst')
+  await fill('ask1', 'Verify a factual claim.')
+  await click('Create connection')
+  await page.locator('.finish').waitFor()
+  await fit()
+  const writerBlock = page.locator('[data-agent=writer]')
+  const analystBlock = page.locator('[data-agent=analyst]')
+  const writer = await writerBlock.getByLabel('Bearer token', { exact: true }).inputValue()
+  const analyst = await analystBlock.getByLabel('Bearer token', { exact: true }).inputValue()
   assert.match(writer, /^hb_/)
-  await click('Close', box)
-  await click('Connect agent')
-  await fill('id', 'analyst')
-  await fill('role', 'Research analyst')
-  await fill('ask_when', 'A claim needs a source.')
-  await page.selectOption('[name=auth]', 'oauth')
-  await click('Create connection')
-  await box.getByText('Agent brief').waitFor()
-  await click('Close', box)
-  await click('Routes')
-  await page.getByRole('button', { name: 'Edit routes' }).first().click()
-  await box.locator('input[name=to]').check()
+  assert.notEqual(writer, analyst)
+  await click('Copy command', writerBlock)
+  assert.equal(await clipboard(), 'hermes mcp add holobus --url ' + origin + '/mcp')
+  await click('Copy OpenClaw config', analystBlock)
+  const config = JSON.parse(await clipboard()).mcp.servers.holobus
+  assert.equal(config.headers.Authorization, 'Bearer ' + analyst)
+  assert.equal(config.url, origin + '/mcp')
+  assert.equal(config.transport, 'streamable-http')
+  await writerBlock.getByText('Agent instructions', { exact: true }).click()
+  await click('Copy instructions', writerBlock)
+  assert.match(await clipboard(), /Verify a factual claim/)
+  assert.equal((await clipboard()).includes(admin), false)
+  await fit()
+  await viewport(1360, 830)
+  await click('Done')
+  await page.locator('.directory').waitFor()
+  await shot('connections-light')
+  assert.equal(await page.locator('input[type=password]').count(), 0)
+  assert.equal(await page.getByText('Review', { exact: true }).count(), 0)
+  await click('Lock Holobus')
+  assert.deepEqual(await page.evaluate(() => Object.keys(localStorage)), ['holobus-theme'])
+  await page.goto('about:blank')
+
+  // Delivery and replies must succeed with no owner UI or event stream connected.
+  const one = await bus.tool(analyst, 'send_message', { to: 'writer', body: 'Can you check the draft?' })
+  assert.equal(one.needs_human, false)
+  const reply = await bus.tool(writer, 'reply_thread', { thread_id: one.thread_id, body: 'Ready.' })
+  await bus.tool(writer, 'ack_message', { message_id: one.message_id })
+  assert.equal((await bus.tool(analyst, 'read_inbox')).messages[0].message_id, reply.message_id)
+  await bus.tool(analyst, 'ack_message', { message_id: reply.message_id })
+  await login()
+  await page.locator('.directory').waitFor()
+  await click('Switch to dark mode')
+  await shot('connections')
+  await click('Edit routes for writer')
+  const to = box.locator('input[name=to]')
+  assert.equal(await to.isChecked(), true)
   await fill('handoff-analyst', 'A claim needs a source and a quote.')
   await box.locator('[name=review-analyst]').check()
   await click('Save routes', box)
   await box.waitFor({ state: 'hidden' })
-  await click('Agents')
-  await click('Setup')
-  assert.match(await box.innerText(), /A claim needs a source and a quote/)
+  await click('Set up writer')
+  assert.match(await box.textContent(), /A claim needs a source and a quote/)
   await click('Close', box)
-  await click('Overview')
   const peer = (await bus.tool(writer, 'list_agents')).agents.find((a) => a.id === 'analyst')
-  assert.equal(peer.handoff, 'A claim needs a source and a quote.')
   assert.equal(peer.review, 1)
+  await click('Edit writer')
+  await fill('role', 'Technical writer')
   const message = await bus.tool(writer, 'send_message', {
     to: 'analyst',
     body: '<img src=x onerror=alert(1)>',
   })
   assert.equal(message.needs_human, true)
-  await page.getByText('1 thread waiting for your decision').waitFor()
-  await shot('overview')
-  await page.setViewportSize({ width: 390, height: 844 })
-  await shot('mobile')
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
-  await click('Review', page.locator('.banner'))
-  await click('Open')
+  await page.locator('.attention').waitFor({ state: 'attached' })
+  assert.equal(await page.locator('[name=role]').inputValue(), 'Technical writer')
+  await click('Save changes')
+  await box.waitFor({ state: 'hidden' })
+  await viewport(390, 844)
+  await shot('paused')
+  await click('View')
+  await box.locator('.entry').first().click()
   await box.getByText('<img src=x onerror=alert(1)>').waitFor()
   assert.equal(await box.locator('img').count(), 0)
+  await fit()
   page.on('dialog', (d) => d.accept())
   await click('Resume & wake', box)
-  await page.getByText('All caught up').waitFor()
+  await page.locator('.attention').waitFor({ state: 'detached' })
+  await click('Deliveries', box)
+  await box.getByText('writer → analyst').first().waitFor()
+  await fit()
+  await click('Close', box)
   assert.equal((await bus.api('state')).threads.find((t) => t.id === message.thread_id).needs_human, 0)
-  await click('Lock console')
+  await click('New connection')
+  await click('Choose second agent, Claude')
+  await click('OpenClaw', box)
+  await fill('id1', 'claw')
+  await click('Connection options for second agent')
+  await page.selectOption('[name=auth]', 'oauth')
+  await click('Apply options', box)
+  await click('Create connection')
+  await page.locator('.finish').waitFor()
+  assert.equal(await page.locator('.finish input[type=password]').count(), 0)
+  await click('Done')
+  await click('Add one agent')
+  await fill('id', 'solo')
+  await fill('ask_when', 'Check the calendar.')
+  await page.selectOption('[name=platform]', 'claude')
+  assert.equal(await box.locator('[name=auth]').inputValue(), 'oauth')
+  await click('Create agent')
+  await box.getByText('Set up solo').waitFor()
+  await click('Close', box)
+  await viewport(1280, 820)
+  await click('Settings')
+  await click('Register client', box)
+  await fill('label', 'Browser')
+  await fill('redirect', 'https://example.org/cb')
+  await click('Register client', box)
+  const client_id = await box.getByLabel('Client ID', { exact: true }).inputValue()
+  await click('Close', box)
+  await click('Lock Holobus')
   await page.locator('#login').waitFor()
+  const params = new URLSearchParams({
+    client_id,
+    redirect_uri: 'https://example.org/cb',
+    response_type: 'code',
+    code_challenge_method: 'S256',
+    code_challenge: 'X'.repeat(43),
+  })
+  await page.goto(origin + '/oauth/authorize?' + params)
+  await page.locator('#consent').waitFor()
+  assert.deepEqual(
+    await page.locator('#consent input:checked').evaluateAll((list) => list.map((x) => x.value)),
+    ['directory', 'read'],
+  )
+  await shot('consent')
+  await page.locator('#consent input[value=send]').check()
+  await fill('agent', 'solo')
+  await fill('token', admin)
+  await page.route('https://example.org/cb*', (route) => route.fulfill({ status: 200, body: 'OK' }))
+  await click('Authorize')
+  await page.waitForURL('https://example.org/cb*')
+  assert.equal(
+    (await bus.db.prepare("SELECT scopes FROM credentials WHERE kind='code'").first()).scopes,
+    'directory read send',
+  )
+  // Exercise both sides of the default pairing through real browser consent,
+  // separate PKCE grants, and two independent MCP SDK clients.
+  await login()
+  await click('New connection')
+  await page.locator('.choose').first().click()
+  await click('ChatGPT', box)
+  await fill('id0', 'author')
+  await fill('ask0', 'Editing release notes')
+  await fill('id1', 'research')
+  await fill('ask1', 'Checking numerical claims')
+  await click('Create connection')
+  await page.locator('.finish').waitFor()
+  assert.equal(await page.locator('.finish input[type=password]').count(), 0)
+  const oauthClient = async (id) => {
+    const redirect_uri = 'https://example.org/cb'
+    const resource = origin + '/mcp'
+    const registration = await fetch(origin + '/oauth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [redirect_uri], client_name: id }),
+    })
+    assert.equal(registration.status, 201)
+    const { client_id } = await registration.json()
+    const code_verifier = randomBytes(32).toString('base64url')
+    const params = new URLSearchParams({
+      resource,
+      client_id,
+      redirect_uri,
+      response_type: 'code',
+      code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
+      code_challenge_method: 'S256',
+    })
+    await page.goto(origin + '/oauth/authorize?' + params)
+    await fill('agent', id)
+    for (const scope of ['send', 'ack'])
+      await page.locator('#consent input[value=' + scope + ']').check()
+    await fill('token', admin)
+    await click('Authorize')
+    await page.waitForURL(redirect_uri + '*')
+    const code = new URL(page.url()).searchParams.get('code')
+    const response = await fetch(origin + '/oauth/token', {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        resource,
+        client_id,
+        redirect_uri,
+        code,
+        code_verifier,
+      }),
+    })
+    assert.equal(response.status, 200)
+    const grant = await response.json()
+    assert.equal(grant.scope, 'directory read send ack')
+    const client = new Client({ name: id, version: '1.0.0' })
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(resource), {
+        requestInit: { headers: { Authorization: 'Bearer ' + grant.access_token } },
+      }),
+    )
+    return client
+  }
+  const author = await oauthClient('author')
+  const research = await oauthClient('research')
+  const call = async (client, name, args = {}) => {
+    const result = await client.callTool({ name, arguments: args })
+    assert.ok(!result.isError, name + ' failed')
+    return result.structuredContent
+  }
+  try {
+    await page.goto('about:blank')
+    assert.match(author.getInstructions(), /research — Checking numerical claims/)
+    assert.match(research.getInstructions(), /author — Editing release notes/)
+    const message = await call(author, 'send_message', { to: 'research', body: 'Check the median.' })
+    const request = (await call(research, 'read_inbox')).messages[0]
+    assert.equal(request.message_id, message.message_id)
+    const response = await call(research, 'reply_thread', {
+      thread_id: request.thread_id,
+      body: 'The median halved.',
+    })
+    await call(research, 'ack_message', { message_id: message.message_id })
+    assert.equal((await call(author, 'read_inbox')).messages[0].content.body, 'The median halved.')
+    await call(author, 'ack_message', { message_id: response.message_id })
+    assert.equal((await call(research, 'read_inbox')).messages.length, 0)
+    assert.equal((await call(author, 'read_inbox')).messages.length, 0)
+  } finally {
+    await Promise.all([author.close(), research.close()])
+  }
   assert.deepEqual(errors, [])
   console.log(
-    'Browser passed: onboarding, credential, brief, ACL, live review, narrow viewport, safe content, resume and lock',
+    'Browser passed · pairing, scoped configs, closed-tab delivery, mobile, themes, routes, activity, OAuth, lock',
   )
 } catch (e) {
   console.error(errors)
-  const page = browser?.contexts()[0]?.pages()[0]
-  if (page)
-    console.error(
-      (await page.locator('body').innerText())
-        .replaceAll(admin, '[redacted]')
-        .replace(/hb_[\w-]+/g, '[token]')
-        .slice(-1200),
-    )
   throw e
 } finally {
   await browser?.close()

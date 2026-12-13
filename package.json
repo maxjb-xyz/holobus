@@ -1,7 +1,18 @@
 {
   "name": "holobus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Private MCP mailbox and wake router for your agents on Cloudflare",
+  "repository": "github:maxjb-xyz/holobus",
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_TOKEN": {
+        "description": "Your private setup token. Generate a fresh value with `openssl rand -hex 32` and save it in your password manager."
+      },
+      "STORAGE_KEY": {
+        "description": "Generate a **different** key with `openssl rand -hex 32` and back it up. This is required to decrypt your data. Never replace it on redeploy."
+      }
+    }
+  },
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -10,6 +21,8 @@
   "files": [
     "cli",
     "dashboard",
+    "docs",
+    "scripts",
     "worker",
     "wrangler.toml"
   ],
@@ -17,11 +30,13 @@
     "node": ">=22.19"
   },
   "scripts": {
-    "check": "tsc --noEmit && node --check dashboard/app.js && node --check cli/index.mjs",
+    "check": "tsc --noEmit && node --check dashboard/app.js && node --check dashboard/ui.js && node --check dashboard/icons.js && node --check cli/index.mjs && node --check cli/relay.mjs",
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "test:browser": "node tests/browser.mjs",
+    "test:deploy": "node tests/deploy.mjs",
     "build": "wrangler deploy --dry-run",
-    "dev": "wrangler d1 migrations apply DB --local && wrangler dev --local"
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "dev": "node scripts/local.mjs && wrangler d1 migrations apply DB --local && wrangler dev --local"
   },
   "dependencies": {
     "wrangler": "4.173.1"

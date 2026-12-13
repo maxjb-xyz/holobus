@@ -17,9 +17,16 @@ const help = `Holobus · a private MCP bus on your Cloudflare account
 
   holobus init [--name worker-name] [--scaffold] [--database-id uuid]
   holobus deploy
+  holobus storage-init                      Add a key to an old scaffold
+  holobus seal-storage                      Encrypt legacy D1 records on the Worker
+  holobus relay                             Run the optional pinned webhook relay
+  holobus pair <first> <second>             Allow both agents to message and reply
+     [--oauth name] [--existing name]       Repeat either flag for both agents
+     [--first-ask "task"] [--second-ask "task"]
   holobus agent add <name> [--wake mailbox|events|grok|hermes|openclaw]
      [--role "specialty"] [--ask "when to delegate"] [--oauth-only]
-     [--host approved.events.host] [--profile sep|chatgpt] [--url https://endpoint] [--scopes "read ack"]
+     [--platform mcp|chatgpt|claude|hermes|openclaw|grok]
+     [--profile sep|chatgpt] [--url https://endpoint/path] [--scopes "read ack"]
   holobus agent list
   holobus agent rotate|revoke|enable|disable <name>
   holobus routes <sender> [recipient ...]   Replace outgoing allowlist
@@ -53,7 +60,8 @@ function init(opt) {
   if (!existsSync(file('.gitignore'))) write('.gitignore', '*\n')
   const name = opt.name || 'holobus-' + generate().slice(0, 8).toLowerCase().replaceAll('_', 'x')
   if (!/^[a-z][a-z0-9-]{0,49}$/.test(name)) throw new Error('Invalid Worker name')
-  if (!existsSync(file('wrangler.toml'))) {
+  const fresh = !existsSync(file('wrangler.toml'))
+  if (fresh) {
     for (const source of ['worker', 'dashboard'])
       cpSync(join(root, source), file(source), { recursive: true, force: false, errorOnExist: true })
     write(
@@ -61,8 +69,10 @@ function init(opt) {
       readFileSync(join(root, 'wrangler.toml'), 'utf8').replaceAll('= "holobus"', '= "' + name + '"'),
     )
   }
-  if (!existsSync(file('secrets.json')))
-    write('secrets.json', JSON.stringify({ ADMIN_TOKEN: generate() }))
+  if (!existsSync(file('secrets.json'))) {
+    if (!fresh) throw new Error('Missing secrets.json. Restore the original from backup.')
+    write('secrets.json', JSON.stringify({ ADMIN_TOKEN: generate(), STORAGE_KEY: generate() }))
+  }
   if (opt['database-id']) setDatabase(opt['database-id'])
   if (opt.scaffold) console.log('Scaffold ready in ' + dir + '. Run holobus deploy when ready.')
   else deploy()
@@ -77,6 +87,16 @@ function setDatabase(uuid) {
 }
 function deploy() {
   const config = read('wrangler.toml')
+  const secrets = JSON.parse(read('secrets.json'))
+  if (!secrets.ADMIN_TOKEN || !secrets.STORAGE_KEY)
+    throw new Error(
+      'Missing Worker secrets. Restore from backup or run storage-init for a pre-encryption upgrade.',
+    )
+  for (const binding of ['MCP_LIMIT', 'OWNER_FAILURE_LIMIT', 'REGISTER_LIMIT', 'TOKEN_LIMIT'])
+    if (!config.includes(binding))
+      throw new Error(
+        'Missing rate limit binding ' + binding + '. Update .holobus/wrangler.toml before deploying.',
+      )
   if (config.includes(placeholder)) {
     const db = config.match(/database_name\s*=\s*"([\w-]+)"/)?.[1]
     if (!db) throw new Error('Missing database name')
@@ -121,6 +141,9 @@ async function admin(action, body) {
 async function main() {
   const strings = [
     'name',
+    'platform',
+    'first-ask',
+    'second-ask',
     'database-id',
     'wake',
     'url',
@@ -143,6 +166,8 @@ async function main() {
     options: {
       ...Object.fromEntries(strings.map((s) => [s, { type: 'string' }])),
       'oauth-only': { type: 'boolean' },
+      oauth: { type: 'string', multiple: true, default: [] },
+      existing: { type: 'string', multiple: true, default: [] },
       scaffold: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -150,12 +175,53 @@ async function main() {
   if (!cmd || opt.help) return console.log(help)
   if (cmd === 'init') return init(opt)
   if (cmd === 'deploy') return deploy()
+  if (cmd === 'relay') return (await import('./relay.mjs')).startRelay()
+  if (cmd === 'storage-init') {
+    const secrets = JSON.parse(read('secrets.json'))
+    if (secrets.STORAGE_KEY) throw new Error('STORAGE_KEY already exists. Refusing to replace it.')
+    if (!secrets.ADMIN_TOKEN) throw new Error('Missing ADMIN_TOKEN. Restore secrets.json from backup.')
+    write('secrets.json', JSON.stringify({ ...secrets, STORAGE_KEY: generate() }))
+    return console.log('Storage key added. Back up .holobus/secrets.json securely before deploying.')
+  }
+  if (cmd === 'seal-storage') {
+    let total = 0
+    while (true) {
+      const result = await admin('seal-storage', {})
+      if (result.done) return console.log('Storage protected. Encrypted ' + total + ' legacy fields.')
+      if (!Number.isSafeInteger(result.processed) || result.processed <= 0)
+        throw new Error('Storage migration did not advance.')
+      total += result.processed
+      console.log('Encrypted ' + total + ' fields…')
+    }
+  }
   if (cmd === 'dashboard') return output(connection())
   if (cmd === 'keygen') return console.log(generate())
   if (cmd === 'seal')
     return output(seal(process.env.HOLOBUS_KEY, opt.kid || 'default', readFileSync(0, 'utf8')))
   if (cmd === 'open')
     return process.stdout.write(open(process.env.HOLOBUS_KEY, JSON.parse(readFileSync(0, 'utf8'))))
+  if (cmd === 'pair') {
+    const names = [sub, id]
+    if (
+      !sub ||
+      !id ||
+      rest.length ||
+      [...opt.existing, ...opt.oauth].some((n) => !names.includes(n)) ||
+      opt.oauth.some((n) => opt.existing.includes(n))
+    )
+      throw new Error('Use pair <first> <second> [--oauth name] [--existing name]')
+    const agents = names.map((name, index) => {
+      if (opt.existing.includes(name)) return { id: name, existing: true }
+      const platform = ['hermes', 'openclaw', 'chatgpt', 'grok', 'claude'].includes(name) ? name : 'mcp'
+      return {
+        id: name,
+        platform,
+        ask_when: opt[index ? 'second-ask' : 'first-ask'],
+        static: !opt['oauth-only'] && !opt.oauth.includes(name),
+      }
+    })
+    return output(await admin('pair', { agents }))
+  }
   if (cmd === 'routes' && sub)
     return output(await admin('routes', { id: sub, to: id ? [id, ...rest] : [] }))
   if (cmd === 'agent' && sub === 'list') return output((await admin('state')).agents)
@@ -164,6 +230,7 @@ async function main() {
     return output(
       await admin(sub, {
         id,
+        platform: opt.platform,
         wake,
         role,
         ask_when: ask,

@@ -2,12 +2,21 @@ export interface Env {
   DB: D1Database
   BUS: DurableObjectNamespace
   ADMIN_TOKEN: string
+  STORAGE_KEY: string
+  RELAY_URL?: string
+  RELAY_KEY?: string
+  MCP_LIMIT: RateLimit
+  REGISTER_LIMIT: RateLimit
+  TOKEN_LIMIT: RateLimit
+  OWNER_FAILURE_LIMIT: RateLimit
   ASSETS: Fetcher
 }
 
 export type Row = Record<string, any>
+export type Write = <T>(task: () => Promise<T>) => Promise<T>
 export interface Agent {
   id: string
+  platform: string
   wake: string
   role: string
   ask_when: string
@@ -21,12 +30,22 @@ export interface Principal {
 export const scopes = ['directory', 'read', 'send', 'ack', 'channels', 'events']
 export const adapters = ['mailbox', 'events', 'grok', 'hermes', 'openclaw']
 export const encode = (s: string) => new TextEncoder().encode(s)
-export const base64 = (bytes: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+export const base64 = (bytes: ArrayBuffer) => {
+  const data = new Uint8Array(bytes)
+  let result = ''
+  for (let i = 0; i < data.length; i += 8192)
+    result += String.fromCharCode(...data.subarray(i, i + 8192))
+  return btoa(result)
+}
 export const key64 = (bytes: ArrayBuffer) =>
   base64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 export const random = () => key64(crypto.getRandomValues(new Uint8Array(32)).buffer)
 export const digest = async (value: string) =>
   key64(await crypto.subtle.digest('SHA-256', encode(value)))
+export async function equalSecret(a: string, b: string) {
+  const [left, right] = await Promise.all([a, b].map((s) => crypto.subtle.digest('SHA-256', encode(s))))
+  return crypto.subtle.timingSafeEqual(left, right)
+}
 export const iso = (n: number) => new Date(n).toISOString()
 export const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
   Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } })
@@ -99,7 +118,7 @@ export const bearer = (req: Request) =>
   req.headers.get('authorization')?.match(/^Bearer ([^ ]+)$/i)?.[1] || ''
 export async function owner(env: Env, token: string) {
   check(env.ADMIN_TOKEN?.length >= 32, 'Set ADMIN_TOKEN (at least 32 characters)', 503)
-  check((await digest(token)) === (await digest(env.ADMIN_TOKEN)), 'Owner authentication required', 401)
+  check(await equalSecret(token, env.ADMIN_TOKEN), 'Owner authentication required', 401)
 }
 export class Store {
   db: D1Database

@@ -2,6 +2,7 @@ import {
   bearer,
   check,
   digest,
+  equalSecret,
   encode,
   Fault,
   json,
@@ -49,7 +50,7 @@ export function permissions(value: unknown) {
   check(granted.length && granted.every((s) => scopes.includes(s)), 'invalid_scope')
   return granted.join(' ')
 }
-export async function authenticate(db: Store, req: Request): Promise<Principal | null> {
+export async function authenticate(db: Store, req: Request, touch = true): Promise<Principal | null> {
   const token = bearer(req)
   if (!token) return null
   const cred = await db.one(
@@ -61,7 +62,7 @@ export async function authenticate(db: Store, req: Request): Promise<Principal |
     Date.now(),
   )
   if (!cred) return null
-  if (!cred.last_seen || Date.now() - cred.last_seen >= 30000)
+  if (touch && (!cred.last_seen || Date.now() - cred.last_seen >= 30000))
     await db.sql('UPDATE agents SET last_seen=? WHERE id=?', Date.now(), cred.agent).run()
   return { id: cred.agent, scopes: cred.scopes.split(' ') }
 }
@@ -100,7 +101,10 @@ async function sign(env: Env, payload: string) {
 async function clientInfo(db: Store, env: Env, id: string): Promise<Row> {
   if (id.startsWith('dcr.')) {
     const [, data, signature, ...rest] = id.split('.')
-    check(!rest.length && signature === (await sign(env, data)), 'invalid_client')
+    check(
+      data && signature && !rest.length && (await equalSecret(signature, await sign(env, data))),
+      'invalid_client',
+    )
     const bytes = Uint8Array.from(atob(data.replaceAll('-', '+').replaceAll('_', '/')), (c) =>
       c.charCodeAt(0),
     )
@@ -171,12 +175,25 @@ export async function oauth(req: Request, db: Store, env: Env) {
       !p.has('resource') || (p.getAll('resource').length === 1 && p.get('resource') === resource),
       'invalid_target',
     )
-    const scope = permissions(p.get('scope') || scopes.join(' '))
+    const requested = permissions(p.get('scope') || 'directory read')
+    const available = p.get('scope') ? requested.split(' ') : scopes
     if (req.method === 'GET')
-      return json({ redirect, scope, label: info.label, dynamic: client.startsWith('dcr.') })
+      return json({
+        redirect,
+        scope: requested,
+        available,
+        label: info.label,
+        dynamic: client.startsWith('dcr.'),
+      })
     check(req.method === 'POST', 'Method not allowed', 405)
     await owner(env, bearer(req))
-    const agent = name((await parse(req)).agent)
+    const consent = await parse(req)
+    const agent = name(consent.agent)
+    const scope = permissions(consent.scope ?? requested)
+    check(
+      scope.split(' ').every((s) => available.includes(s)),
+      'invalid_scope',
+    )
     check(
       await db.one('SELECT id FROM agents WHERE enabled=1 AND id=?', agent),
       'Unknown or disabled agent',
@@ -222,7 +239,7 @@ export async function oauth(req: Request, db: Store, env: Env) {
   if (info.method === 'client_secret_basic') check(auth?.startsWith('Basic '), 'invalid_client', 401)
   if (info.method === 'client_secret_post') check(!auth, 'invalid_client', 401)
   check(
-    !info.secret_hash || (secret && (await digest(secret)) === info.secret_hash),
+    !info.secret_hash || (secret && (await equalSecret(await digest(secret), info.secret_hash))),
     'invalid_client',
     401,
   )
@@ -262,7 +279,7 @@ export async function oauth(req: Request, db: Store, env: Env) {
     check(
       row.redirect === p.redirect_uri &&
         /^[A-Za-z0-9._~-]{43,128}$/.test(p.code_verifier || '') &&
-        (await digest(p.code_verifier)) === row.challenge,
+        (await equalSecret(await digest(p.code_verifier), row.challenge)),
       'invalid_grant',
     )
   }
@@ -274,9 +291,11 @@ export async function oauth(req: Request, db: Store, env: Env) {
   const family = row.family || random()
   const access = random(),
     next = random()
-  const insert = `INSERT INTO credentials(hash,agent,kind,scopes,expires,client,family,audience) VALUES(?,?,?,?,?,?,?,?)`
-  await db.batch([
-    db.sql('UPDATE credentials SET used=1,family=? WHERE hash=?', family, hash),
+  // Public OAuth requests never take the bus lock. Both inserts and consumption
+  // are conditional on the same unspent grant in a single D1 transaction.
+  const insert = `INSERT INTO credentials(hash,agent,kind,scopes,expires,client,family,audience)
+    SELECT ?,?,?,?,?,?,?,? FROM credentials WHERE hash=? AND used=0`
+  const batch = await db.batch([
     db.sql(
       insert,
       await digest(access),
@@ -287,6 +306,7 @@ export async function oauth(req: Request, db: Store, env: Env) {
       client,
       family,
       resource,
+      hash,
     ),
     db.sql(
       insert,
@@ -298,9 +318,20 @@ export async function oauth(req: Request, db: Store, env: Env) {
       client,
       family,
       resource,
+      hash,
     ),
+    db.sql('UPDATE credentials SET used=1,family=? WHERE hash=? AND used=0', family, hash),
     db.sql('DELETE FROM credentials WHERE expires<=?', now),
   ])
+  if (batch[2].meta.changes !== 1) {
+    await db
+      .sql(
+        'DELETE FROM credentials WHERE family IN (SELECT family FROM credentials WHERE hash=? AND used=1)',
+        hash,
+      )
+      .run()
+    throw new Fault('invalid_grant')
+  }
   return json({
     access_token: access,
     refresh_token: next,

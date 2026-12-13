@@ -3,6 +3,7 @@ import {
   base64,
   check,
   digest,
+  equalSecret,
   encode,
   Fault,
   iso,
@@ -14,7 +15,10 @@ import {
   str,
   type Agent,
   type Row,
+  type Write,
 } from './core.ts'
+import type { ProtectedStore } from './storage.ts'
+import { wrapWake } from './relay-wire.js'
 
 export const eventName = 'inbox.message'
 const string = { type: 'string' }
@@ -51,39 +55,8 @@ export function callback(raw: unknown) {
   )
   return url
 }
-export function publicIP(ip: string) {
-  if (ip.includes(':')) {
-    // Only global unicast, excluding transition mechanisms and documentation ranges.
-    try {
-      const host = new URL('https://[' + ip + ']/').hostname.slice(1, -1)
-      return (
-        /^[23][0-9a-f]{3}:/.test(host) &&
-        !/^(2001:(:|[0-1]?[0-9a-f]{1,2}:|db8:)|2002:|3fff:[0-9a-f]{0,3}:)/.test(host)
-      )
-    } catch {
-      return false
-    }
-  }
-  const octets = ip.split('.').map(Number)
-  const [a, b] = octets
-  return (
-    octets.length === 4 &&
-    octets.every((i) => Number.isInteger(i) && i >= 0 && i <= 255) &&
-    a > 0 &&
-    a < 224 &&
-    a !== 10 &&
-    a !== 127 &&
-    !(a === 100 && b >= 64 && b <= 127) &&
-    !(a === 169 && b === 254) &&
-    !(a === 172 && b >= 16 && b <= 31) &&
-    !(
-      a === 192 &&
-      (b === 168 || (b === 0 && [0, 2].includes(octets[2])) || (b === 88 && octets[2] === 99))
-    ) &&
-    !(a === 198 && ([18, 19].includes(b) || (b === 51 && octets[2] === 100))) &&
-    !(a === 203 && b === 0 && octets[2] === 113)
-  )
-}
+import { publicIP } from './address.js'
+export { publicIP }
 async function verifyDNS(host: string) {
   const addresses = await Promise.all(
     ['A', 'AAAA'].map(async (type) => {
@@ -127,10 +100,17 @@ export function configure(wake: string, input: Row, previous: Row = {}): Row {
   if (wake === 'mailbox') return {}
   if (wake === 'events') {
     const profile = input.profile === 'chatgpt' ? 'chatgpt' : 'sep'
-    if (!input.host) return { host: '', profile }
-    const host = str(input.host, 253).toLowerCase()
-    check(callback('https://' + host).hostname === host, 'Specify the approved callback hostname only')
-    return { host, profile }
+    const entries = input.urls ?? (input.url ? [input.url] : [])
+    check(Array.isArray(entries) && entries.length <= 4, 'Approve up to four callback URLs')
+    const urls = [...new Set(entries.map((raw) => callback(raw).href))]
+    if (input.host) {
+      const host = str(input.host, 253).toLowerCase()
+      check(
+        urls.length && urls.every((raw) => new URL(raw).hostname === host),
+        'Enter exact callback URLs, including paths. A hostname alone cannot approve callbacks.',
+      )
+    }
+    return { urls, profile }
   }
   const url = callback(input.url)
   if (!input.secret) check(url.href === previous.url, 'Provide a secret for the new destination')
@@ -156,7 +136,12 @@ export function configure(wake: string, input: Row, previous: Row = {}): Row {
     }
     const header = str(input.header || 'X-Hub-Signature-256', 64)
     const prefix = input.prefix ?? 'sha256='
-    check(/^x-[a-z0-9-]+$/i.test(header) && /^[\w=,.-]{0,32}$/.test(prefix), 'Invalid signature options')
+    check(
+      /^x-[a-z0-9-]+$/i.test(header) &&
+        header.toLowerCase() !== 'x-holobus-timestamp' &&
+        /^[\w=,.-]{0,32}$/.test(prefix),
+      'Invalid signature options',
+    )
     return {
       url: url.href,
       secret,
@@ -226,7 +211,9 @@ export async function prepare(
     headers[config.header] = (config.header === 'Authorization' ? 'Bearer ' : '') + config.secret
     body = JSON.stringify({ message: body, deliver: false })
   } else if (adapter === 'grok') {
-    const signature = await hmac(encode(config.secret), body)
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    headers['X-Holobus-Timestamp'] = timestamp
+    const signature = await hmac(encode(config.secret), timestamp + '.' + body)
     headers[config.header] =
       config.prefix +
       (config.encoding === 'base64'
@@ -237,12 +224,27 @@ export async function prepare(
   return { headers, body }
 }
 async function post(
+  db: ProtectedStore,
   raw: string,
   payload: { headers: Record<string, string>; body: string },
   ready?: () => Promise<boolean>,
 ) {
   const url = callback(raw)
   await verifyDNS(url.hostname)
+  if (db.relay) {
+    const relay = callback(db.relay.url)
+    check(relay.pathname === '/holobus-wake' && !relay.search, 'Invalid relay endpoint')
+    await verifyDNS(relay.hostname)
+    const body = await wrapWake(db.relay.key, await digest(url.href), payload)
+    if (ready && !(await ready())) return null
+    return fetch(relay.href, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000),
+    })
+  }
   if (ready && !(await ready())) return null
   return fetch(url.href, {
     method: 'POST',
@@ -252,7 +254,7 @@ async function post(
   })
 }
 
-export async function events(db: Store, agent: Agent, method: string, p: Row) {
+export async function events(db: ProtectedStore, agent: Agent, method: string, p: Row, write: Write) {
   check(agent.wake === 'events', 'Enable Events for this connection', 403)
   if (method === 'events/list') return { resultType: 'complete', events: [descriptor] }
   check(
@@ -267,25 +269,50 @@ export async function events(db: Store, agent: Agent, method: string, p: Row) {
   )
   const delivery = object(p.delivery)
   const url = callback(delivery.url)
-  const config = JSON.parse(agent.config)
-  if (url.hostname !== config.host) {
-    // Record only the hostname, never the callback path or client-supplied key.
-    const last = await db.one(
-      "SELECT created FROM audit WHERE actor=? AND action='events.host' ORDER BY seq DESC LIMIT 1",
-      agent.id,
-    )
-    if (!last || last.created < Date.now() - 30000)
-      await db.audit(agent.id, 'events.host', url.hostname).run()
-    throw new Fault('Owner must approve the callback hostname in Holobus, then retry', 403, -32024)
+  const config = await db.config(agent)
+  const mutate: Write = (task) =>
+    write(async () => {
+      const current = await db.one(
+        "SELECT config FROM agents WHERE id=? AND enabled=1 AND wake='events'",
+        agent.id,
+      )
+      check(current?.config === agent.config, 'Connection changed, retry subscription', 403, -32024)
+      return task()
+    })
+  if (method === 'events/subscribe' && !config.urls?.includes(url.href)) {
+    return mutate(async () => {
+      // Never log callback paths, query parameters or signing keys. Only the owner
+      // can inspect the proposed destination and approve it out of band.
+      const last = await db.one(
+        "SELECT created FROM audit WHERE actor=? AND action='events.host' ORDER BY seq DESC LIMIT 1",
+        agent.id,
+      )
+      if (!last || last.created < Date.now() - 30000)
+        await db.batch([
+          db.audit(agent.id, 'events.host', url.hostname),
+          db.sql(
+            'INSERT OR REPLACE INTO callback_requests VALUES(?,?,?)',
+            agent.id,
+            await db.seal('callback_requests.destination', agent.id, url.href),
+            Date.now(),
+          ),
+        ])
+      throw new Fault('Owner must approve the exact callback URL in Holobus, then retry', 403, -32024)
+    })
   }
   const id = 'sub_' + (await digest(JSON.stringify([agent.id, url.href, eventName, {}])))
   if (method === 'events/unsubscribe') {
-    await db.batch([
-      db.sql('DELETE FROM subscriptions WHERE id=? AND agent=?', id, agent.id),
-      db.sql("UPDATE deliveries SET status='cancelled' WHERE subscription=? AND status='pending'", id),
-      db.audit(agent.id, 'events.unsubscribe', id),
-    ])
-    return { resultType: 'complete' }
+    return mutate(async () => {
+      await db.batch([
+        db.sql('DELETE FROM subscriptions WHERE id=? AND agent=?', id, agent.id),
+        db.sql(
+          "UPDATE deliveries SET status='cancelled',burst_id=NULL WHERE subscription=? AND burst_id IS NOT NULL AND status IN ('pending','coalesced')",
+          id,
+        ),
+        db.audit(agent.id, 'events.unsubscribe', id),
+      ])
+      return { resultType: 'complete' }
+    })
   }
   check(delivery.mode === 'webhook', 'Only webhook delivery is supported')
   const secret = str(delivery.secret, 128)
@@ -294,24 +321,22 @@ export async function events(db: Store, agent: Agent, method: string, p: Row) {
     p.ttlMs == null
       ? 3600000
       : Math.max(60000, Math.min(86400000, number(p.ttlMs, 0, Number.MAX_SAFE_INTEGER)))
-  const previous = await db.one('SELECT expires FROM subscriptions WHERE id=?', id)
-  if (!previous || previous.expires <= Date.now()) {
-    const active = await db.one(
-      'SELECT count(*) n FROM subscriptions WHERE agent=? AND expires>?',
-      agent.id,
-      Date.now(),
-    )
-    check(active!.n < 4, 'Too many subscriptions', 429)
+  const verification = await mutate(async () => {
+    const previous = await db.one('SELECT expires FROM subscriptions WHERE id=?', id)
+    if (previous && previous.expires > Date.now()) return null
     const recent = await db.one(
       "SELECT count(*) n FROM audit WHERE actor=? AND action='events.verify' AND created>?",
       agent.id,
       Date.now() - 60000,
     )
     check(recent!.n < 6, 'Verification rate exceeded', 429)
-    await db.audit(agent.id, 'events.verify', id).run()
+    return (await db.audit(agent.id, 'events.verify', id).run()).meta.last_row_id
+  })
+  if (verification !== null) {
     const challenge = random()
     try {
       const res = await post(
+        db,
         url.href,
         await prepare(
           'events',
@@ -325,9 +350,7 @@ export async function events(db: Store, agent: Agent, method: string, p: Row) {
       check(res, 'Verification failed')
       const echo = JSON.parse(await limited(res))
       check(
-        res.ok &&
-          typeof echo.challenge === 'string' &&
-          (await digest(echo.challenge)) === (await digest(challenge)),
+        res.ok && typeof echo.challenge === 'string' && (await equalSecret(echo.challenge, challenge)),
         'Verification failed',
       )
     } catch {
@@ -338,33 +361,58 @@ export async function events(db: Store, agent: Agent, method: string, p: Row) {
       )
     }
   }
-  const expires = Date.now() + ttl
-  await db.batch([
-    db.sql('DELETE FROM subscriptions WHERE expires<=?', Date.now()),
-    db.sql(
-      'INSERT OR REPLACE INTO subscriptions(id,agent,url,secret,expires) VALUES(?,?,?,?,?)',
-      id,
+  return mutate(async () => {
+    // Verification happens without the write lock. A newer request, unsubscribe,
+    // revocation or configuration edit takes precedence over a late response.
+    if (verification !== null) {
+      const last = await db.one(
+        'SELECT seq FROM audit WHERE actor=? AND target=? ORDER BY seq DESC LIMIT 1',
+        agent.id,
+        id,
+      )
+      check(last?.seq === verification, 'Subscription superseded', 409)
+    } else {
+      check(
+        await db.one('SELECT id FROM subscriptions WHERE id=? AND expires>?', id, Date.now()),
+        'Subscription expired or cancelled',
+        409,
+      )
+    }
+    const active = await db.one(
+      'SELECT count(*) n FROM subscriptions WHERE agent=? AND expires>? AND id<>?',
       agent.id,
-      url.href,
-      secret,
-      expires,
-    ),
-    db.audit(agent.id, 'events.subscribe', id),
-  ])
-  return {
-    resultType: 'complete',
-    id,
-    refreshBefore: iso(expires),
-    cursor: null,
-    truncated: p.cursor != null,
-  }
+      Date.now(),
+      id,
+    )
+    check(active!.n < 4, 'Too many subscriptions', 429)
+    const expires = Date.now() + ttl
+    await db.batch([
+      db.sql('DELETE FROM subscriptions WHERE expires<=?', Date.now()),
+      db.sql(
+        'INSERT OR REPLACE INTO subscriptions(id,agent,url,secret,expires) VALUES(?,?,?,?,?)',
+        id,
+        agent.id,
+        await db.seal('subscriptions.url', id, url.href),
+        await db.seal('subscriptions.secret', id, secret),
+        expires,
+      ),
+      db.audit(agent.id, 'events.subscribe', id),
+    ])
+    return {
+      resultType: 'complete',
+      id,
+      refreshBefore: iso(expires),
+      cursor: null,
+      truncated: p.cursor != null,
+    }
+  })
 }
 
 // D1 records the outbox in the same commit as the inbox. The alarm can safely
 // re-run after a crash. Delivery IDs, unlike timestamps, survive every retry.
 export async function queue(
   db: Store,
-  a: Agent,
+  a: Pick<Agent, 'id' | 'wake'>,
   message: string,
   thread: string,
   now: number,
@@ -376,7 +424,7 @@ export async function queue(
       : []
   const ids: (string | null)[] = subs.length ? subs.map((s) => s.id) : [null]
   const pending = await db.all(
-    `SELECT subscription FROM deliveries d JOIN messages m ON m.id=d.message_id
+    `SELECT subscription,d.id,d.burst_id FROM deliveries d JOIN messages m ON m.id=d.message_id
     WHERE d.recipient=? AND m.thread_id=? AND d.status='pending' AND d.attempts=0 AND d.due>?`,
     a.id,
     thread,
@@ -384,30 +432,62 @@ export async function queue(
   )
   return ids.map((sub) => {
     const mailbox = a.wake === 'mailbox' || (a.wake === 'events' && !sub)
-    const status = parked
-      ? 'held'
-      : mailbox
-        ? 'mailbox'
-        : pending.some((p) => p.subscription === sub)
-          ? 'coalesced'
-          : 'pending'
+    const id = 'msg_' + random()
+    const leader = pending.find((p) => p.subscription === sub)
+    const status = parked ? 'held' : mailbox ? 'mailbox' : leader ? 'coalesced' : 'pending'
     return db.sql(
-      'INSERT INTO deliveries(id,message_id,recipient,subscription,adapter,status,due) VALUES(?,?,?,?,?,?,?)',
-      'msg_' + random(),
+      'INSERT INTO deliveries(id,message_id,recipient,subscription,adapter,status,due,burst_id) VALUES(?,?,?,?,?,?,?,?)',
+      id,
       message,
       a.id,
       sub,
       a.wake,
       status,
       now + 1500,
+      parked || mailbox ? null : (leader?.burst_id ?? id),
     )
   })
 }
 
-export async function deliver(db: Store, id: string) {
+// Each open burst has at most one pending wake. Settle after the alarm,
+// including after a crash between recording a terminal outcome and promotion.
+export async function settleBursts(db: Store) {
+  const now = Date.now()
+  await db.batch([
+    db.sql(`UPDATE deliveries SET burst_id=NULL WHERE burst_id IN
+      (SELECT burst_id FROM deliveries WHERE burst_id IS NOT NULL AND status='delivered')`),
+    db.sql(
+      `UPDATE deliveries SET status='cancelled',burst_id=NULL
+      WHERE burst_id IS NOT NULL AND status='coalesced' AND NOT EXISTS (
+        SELECT 1 FROM messages m JOIN threads t ON t.id=m.thread_id
+        JOIN routes r ON r.src=m.sender AND r.dst=deliveries.recipient
+        JOIN agents a ON a.id=r.dst AND a.enabled=1 AND a.wake=deliveries.adapter
+        JOIN inbox i ON i.message_id=m.id AND i.recipient=a.id
+        WHERE m.id=deliveries.message_id AND t.expires_at>? AND t.needs_human=0 AND i.outcome IS NULL
+          AND (deliveries.subscription IS NULL OR EXISTS(
+            SELECT 1 FROM subscriptions s WHERE s.id=deliveries.subscription AND s.agent=a.id AND s.expires>?))
+      )`,
+      now,
+      now,
+    ),
+    db.sql(
+      `UPDATE deliveries SET status='pending',due=?
+      WHERE rowid IN (SELECT MIN(CASE WHEN status='coalesced' THEN rowid END)
+      FROM deliveries WHERE burst_id IS NOT NULL GROUP BY burst_id
+      HAVING SUM(status='pending')=0)`,
+      now,
+    ),
+    db.sql(
+      "UPDATE deliveries SET burst_id=NULL WHERE burst_id IS NOT NULL AND status IN ('cancelled','failed')",
+    ),
+  ])
+}
+
+export async function deliver(db: ProtectedStore, id: string) {
   const row = await db.one(
     `SELECT d.*,a.config,a.enabled,a.wake,m.thread_id,m.sender,m.created,t.needs_human,t.expires_at,
-    s.expires,s.url,s.secret,r.src FROM deliveries d JOIN agents a ON a.id=d.recipient
+    s.expires,s.url,s.secret,r.src,i.outcome FROM deliveries d JOIN agents a ON a.id=d.recipient
+    JOIN inbox i ON i.message_id=d.message_id AND i.recipient=d.recipient
     JOIN messages m ON m.id=d.message_id JOIN threads t ON t.id=m.thread_id
     LEFT JOIN subscriptions s ON s.id=d.subscription
     LEFT JOIN routes r ON r.src=m.sender AND r.dst=d.recipient
@@ -419,6 +499,7 @@ export async function deliver(db: Store, id: string) {
     "UPDATE deliveries SET status=?,error=?,due=?,attempts=attempts+? WHERE id=? AND status='pending'"
   if (
     !row.enabled ||
+    row.outcome ||
     !row.src ||
     row.wake !== row.adapter ||
     row.needs_human ||
@@ -428,22 +509,32 @@ export async function deliver(db: Store, id: string) {
     await db.sql(update, 'cancelled', null, 0, 0, id).run()
     return
   }
-  const config = row.subscription
-    ? { url: row.url, secret: row.secret, profile: JSON.parse(row.config).profile }
-    : JSON.parse(row.config)
-  const pointer = { thread_id: row.thread_id, message_id: row.message_id, sender_id: row.sender }
   let error: string | null = null,
     retry = true
   try {
+    const agentConfig = await db.config({ id: row.recipient, config: row.config })
+    const config = row.subscription
+      ? {
+          url: await db.open('subscriptions.url', row.subscription, row.url),
+          secret: await db.open('subscriptions.secret', row.subscription, row.secret),
+          profile: agentConfig.profile,
+        }
+      : agentConfig
+    const pointer = { thread_id: row.thread_id, message_id: row.message_id, sender_id: row.sender }
+    if (row.subscription && !agentConfig.urls?.includes(config.url)) {
+      await db.sql(update, 'cancelled', null, 0, 0, id).run()
+      return
+    }
     const payload = await prepare(row.adapter, config, id, pointer, row.created, row.subscription)
     // The owner may have parked the thread or changed a credential during DNS.
-    const res = await post(config.url, payload, async () => {
+    const res = await post(db, config.url, payload, async () => {
       const latest = await db.one(
         `SELECT d.status,a.config,s.secret,s.expires FROM deliveries d
         JOIN agents a ON d.recipient=a.id JOIN messages m ON d.message_id=m.id
         JOIN routes r ON r.src=m.sender AND r.dst=d.recipient
         LEFT JOIN subscriptions s ON d.subscription=s.id
-        WHERE d.id=? AND a.enabled=1`,
+        JOIN inbox i ON i.message_id=m.id AND i.recipient=d.recipient
+        WHERE d.id=? AND a.enabled=1 AND i.outcome IS NULL`,
         id,
       )
       return (
@@ -451,7 +542,12 @@ export async function deliver(db: Store, id: string) {
         latest.status === 'pending' &&
         row.expires_at > Date.now() &&
         latest.config === row.config &&
-        (!row.subscription || (latest.secret === row.secret && latest.expires > Date.now()))
+        (!row.subscription ||
+          (latest.expires > Date.now() &&
+            (await equalSecret(
+              await db.open('subscriptions.secret', row.subscription, latest.secret),
+              config.secret,
+            ))))
       )
     })
     if (!res) {
@@ -463,8 +559,11 @@ export async function deliver(db: Store, id: string) {
       error = 'HTTP ' + res.status
       retry = res.status >= 500 || [408, 425, 429].includes(res.status)
     }
-  } catch {
-    error = 'Connection failed'
+  } catch (cause) {
+    error =
+      cause instanceof Fault && cause.status === 503
+        ? 'Storage authentication failed'
+        : 'Connection failed'
   }
   const status = !error ? 'delivered' : retry && row.attempts < 4 ? 'pending' : 'failed'
   await db.sql(update, status, error, Date.now() + 5000 * 4 ** row.attempts, 1, id).run()

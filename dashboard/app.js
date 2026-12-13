@@ -1,620 +1,965 @@
-const $ = (s) => document.querySelector(s)
+import {
+  $,
+  esc,
+  platforms,
+  wakes,
+  endpoint,
+  mark,
+  ic,
+  logo,
+  btn,
+  tool,
+  small,
+  submit,
+  date,
+  age,
+  field,
+  select,
+  error,
+  empty,
+  nameAttrs,
+  note,
+  ownerField,
+  reveal,
+  defaultScope,
+  scopeFields,
+  network,
+} from './ui.js'
+
 const app = $('#app'),
   dialog = $('dialog')
-const esc = (value) =>
-  String(value ?? '').replace(
-    /[&<>"']/g,
-    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
-  )
-const brand = '<div class="brand"><img src="/logo.svg" alt="">Holobus</div>'
-const paths = {
-  Overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
-  Agents: 'M5 6h14l2 2v10l-2 2H5l-2-2V8zM12 6V2M9 12v2m6-2v2',
-  Routes: 'M4 6h16l-4-4m4 4-4 4M20 18H4l4 4m-4-4 4-4',
-  Threads: 'M3 4h18v13H9l-6 4zM7 9h10M7 13h6',
-  Deliveries: 'M3 12h4l4-9 4 18 3-9h4',
-  Review: 'M3 4h18v16H3zM3 13h5l2 3h4l2-3h5M12 7v4',
-  Access: 'M12 3 3 7v5q0 6 9 10 9-4 9-10V7zM8 12l3 3 5-6',
-  lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
-  plus: 'M12 4v16M4 12h16',
-  copy: 'M8 8h12v13H8zM16 5V3H4v13h1',
-  close: 'M6 6l12 12M6 18 18 6',
-  next: 'M5 12h14m-6-6 6 6-6 6',
-  edit: 'M4 16 16 4l4 4L8 20H4zM14 6l4 4',
-}
-const icon = (k) =>
-  `<svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"><path d="${paths[k]}"/></svg>`
-const button = (text, action, id = '', cls = '') =>
-  `<button type="button" class="${cls}" data-act="${action}" data-id="${esc(id)}">${text}</button>`
-const plus = () => button(icon('plus') + 'Connect agent', 'add', '', 'primary')
-const date = (n) =>
-  n
-    ? new Date(n).toLocaleString(undefined, {
-        month: 'short',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: '2-digit',
-      })
-    : 'Never'
-const age = (n) =>
-  !n
-    ? 'Never seen'
-    : Date.now() - n < 60000
-      ? 'Just now'
-      : Date.now() - n < 3600000
-        ? Math.floor((Date.now() - n) / 60000) + 'm ago'
-        : date(n)
-const badge = (text, color = '') => `<span class="badge ${color}">${esc(text)}</span>`
-const field = (label, id, value = '', attrs = '') =>
-  `<label>${label}<input name="${id}" value="${esc(value)}" ${attrs}></label>`
-const empty = (title, detail) => `<div class="empty"><strong>${title}</strong><p>${detail}</p></div>`
-const panel = (title, content, control = '') =>
-  `<section><div class="bar"><h2>${title}</h2>${control}</div>${content}</section>`
-const table = (heads, rows) =>
-  `<div class="scroll"><table><thead><tr>${heads.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((v, i) => `<td data-label="${esc(heads[i])}">${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+const agents = () => state.agents
+const find = (id) => agents().find((a) => a.id === id)
+const routes = (id) => state.routes.filter((r) => r.src === id).map((r) => r.dst)
+const rule = (src, dst) => state.routes.find((r) => r.src === src && r.dst === dst)
+const paused = () => state.threads.filter((t) => t.needs_human)
+const enabled = () => agents().filter((a) => a.enabled)
+const provider = (a) => platforms[a.platform].name
+const status = (a) =>
+  !a.enabled
+    ? 'Disabled'
+    : !a.scopes && !a.grants
+      ? 'Needs authorization'
+      : a.last_seen
+        ? 'Last used ' + age(a.last_seen).toLowerCase()
+        : a.grants
+          ? 'Authorized'
+          : 'Not used yet'
 let token = '',
   state,
-  view = 'Overview',
-  live,
+  session,
+  version = 0,
+  applied = 0,
   online = false,
-  toastTimer,
-  revision = 0,
-  applied = 0
-const endpoint = location.origin + '/mcp'
+  timer
+let draft = null,
+  screen = 'login',
+  currentPanel = '',
+  panelId = '',
+  savedFocus
+let theme = 'dark'
+try {
+  if (localStorage.getItem('holobus-theme') === 'light') theme = 'light'
+} catch {}
+document.documentElement.dataset.theme = theme
+const toggle = () =>
+  tool(
+    'Switch to ' + (theme === 'dark' ? 'light' : 'dark') + ' mode',
+    theme === 'dark' ? 'sun' : 'moon',
+    'theme',
+  )
 function notice(msg) {
-  clearTimeout(toastTimer)
-  $('#toast').hidden = false
-  $('#toast').textContent = msg
-  toastTimer = setTimeout(() => ($('#toast').hidden = true), 4500)
+  clearTimeout(timer)
+  const el = $('#toast')
+  el.textContent = msg
+  el.hidden = false
+  timer = setTimeout(() => (el.hidden = true), 3200)
 }
-async function api(path, body, auth = token) {
+async function api(path, body, auth = token, signal = session?.signal) {
   const res = await fetch(path, {
     headers: {
       'Content-Type': 'application/json',
       ...(auth ? { Authorization: 'Bearer ' + auth } : {}),
     },
     method: body ? 'POST' : 'GET',
-    body: JSON.stringify(body),
+    body: body ? JSON.stringify(body) : undefined,
     redirect: 'error',
+    signal,
   })
   const data = await res.json()
-  if (!res.ok) throw new Error(data.error_description || data.error || 'Request failed')
+  if (!res.ok) {
+    if (res.status === 429) throw Error('Too many requests. Wait a minute, then try again.')
+    if (res.status === 401) throw Error('That owner token was not accepted. Check it and try again.')
+    throw Error(data.error_description || data.error || 'Request failed')
+  }
   return data
 }
-function modal(title, content) {
-  dialog.innerHTML = `<div class="bar"><h2 id="modal-title">${title}</h2><button type="button" aria-label="Close" class="plain" data-act="dismiss">${icon('close')}</button></div><div class="sheet">${content}<div role="alert" class="error"></div></div>`
-  if (!dialog.open) dialog.showModal()
+function modal(title, content, panel = '', id = '', wide = false) {
+  currentPanel = panel
+  panelId = id
+  dialog.classList.toggle('wide', wide)
+  dialog.innerHTML = `<div class="bar"><h2 id="modal-title">${esc(title)}</h2>${tool('Close', 'x', 'dismiss')}</div><div class="sheet">${content}${error}</div>`
+  if (!dialog.open) {
+    savedFocus = document.activeElement
+    dialog.showModal()
+  }
   dialog.scrollTop = 0
+  const focus = dialog.querySelector('[autofocus]') || $('#modal-title')
+  if (focus.tagName === 'H2') focus.tabIndex = -1
+  focus.focus({ preventScroll: true })
 }
-dialog.onclose = () => {
+function dismiss() {
+  if (!dialog.open) return
+  currentPanel = panelId = ''
+  dialog.close()
   dialog.replaceChildren()
+  if (savedFocus?.isConnected) savedFocus.focus({ preventScroll: true })
 }
-const submit = (label) => `<footer><button class="primary">${label}</button></footer>`
-function reveal(label, value) {
-  return `<div class="reveal"><div class="row"><strong>${label}</strong>${button(icon('copy') + 'Copy', 'copy', '', 'small')}</div><pre>${esc(value)}</pre></div>`
+dialog.oncancel = (e) => {
+  e.preventDefault()
+  dismiss()
+}
+function header(unlocked = false) {
+  return `<header class="mast"><div class="brand">${mark}Holobus</div>
+ <div class="actions">
+ ${unlocked ? tool('Activity', 'history', 'activity') + tool('Settings', 'settings', 'settings') : small('circle-help', 'Setup guide', 'guide', '', 'plain')}
+ <span class="divider"></span>${toggle()}${unlocked ? tool('Lock Holobus', 'lock', 'logout') : ''}
+ </div></header>`
+}
+function enter(next) {
+  if (screen !== next) window.scrollTo(0, 0)
+  screen = next
 }
 function login() {
-  applied = ++revision
+  session?.abort()
+  session = null
   token = ''
-  live?.abort()
   state = null
+  draft = null
   online = false
-  view = 'Overview'
-  app.innerHTML = `<main class="login">
-    <div class="signin">${brand}<div>
-    <div class="eyebrow">OWNER CONSOLE</div>
-    <h1>Open your bus</h1>
-    <p>Manage your agents, decide who can talk to whom, and review requests that need you.</p>
-    <form id="login">${field('Owner token', 'token', '', 'type="password" placeholder="Enter your owner token" required autocomplete="current-password"')}
-    <div class="error" role="alert"></div><button class="primary">Unlock console ${icon('next')}</button></form>
-    <p class="hint">Run <code>holobus dashboard</code> in your setup folder to find your token.</p></div>
-    <small>${icon('lock')} Your token stays in this tab’s memory.</small></div>
-    <div class="art"><div class="art-label"><span class="dot"></span> PERSONAL NETWORK</div>
-    <svg viewBox="0 0 520 440" aria-hidden="true">
-    <g fill="none" stroke="#49716b" stroke-dasharray="3 7"><circle cx="260" cy="220" r="188"/><circle cx="260" cy="220" r="135"/><circle cx="260" cy="220" r="90"/></g>
-    <g stroke="#83cbaa" fill="none" stroke-width="2"><path d="M90 110h80q20 0 20 20v70q0 20 20 20h100q20 0 20 20v70q0 20 20 20h80M90 330h80q20 0 20-20v-70q0-20 20-20h100q20 0 20-20v-70q0-20 20-20h80M260 220V51"/></g>
-    <g fill="#a1f3c4"><circle cx="190" cy="162" r="5"/><circle cx="330" cy="277" r="5"/><circle cx="144" cy="330" r="5"/><circle cx="373" cy="110" r="5"/><circle cx="260" cy="115" r="5"/></g>
-    <image href="/logo.svg" x="217" y="177" width="86" height="86"/>
-    ${[
-      [90, 110, 'Research', '#b6ccff'],
-      [430, 110, 'Planning', '#f7cf97'],
-      [90, 330, 'Writing', '#f4ab93'],
-      [430, 330, 'Review', '#cfc1fa'],
-      [260, 51, 'Code', '#a1e4e0'],
-    ]
-      .map(
-        ([x, y, label, color]) =>
-          `<g transform="translate(${x} ${y})"><rect x="-60" y="-21" width="120" height="42" rx="21" fill="#153a34" stroke="#48716a"/><circle cx="-40" r="6" fill="${color}"/><text text-anchor="middle" x="10" y="5" fill="#edf7ee" font-size="14">${label}</text></g>`,
-      )
-      .join('')}</svg>
-    <div class="art-caption">One private inbox per agent.<br>Every route is yours to approve.</div></div></main>`
+  applied = ++version
+  enter('login')
+  dismiss()
+  $('#toast').hidden = true
+  app.innerHTML =
+    header() +
+    `<main class="landing">
+ ${network()}
+ <div class="intro"><h1>Connect your agents</h1>
+ <p>One private channel between the AI tools you use.</p></div>
+ <form id="login" class="login">${ownerField()}${error}${submit('Open Holobus', 'arrow-right')}</form>
+ <small class="privacy">${ic('lock-keyhole', 14)}Your token stays in this tab’s memory.</small>
+ </main>`
 }
 async function consent() {
-  app.innerHTML = `<main class="consent">${brand}<div id="approval">Checking connector…</div></main>`
+  enter('consent')
+  app.innerHTML =
+    header() +
+    `<main class="narrow"><div class="panel consent" id="approval" aria-live="polite"><p>Checking connector…</p></div></main>`
   try {
     const info = await api('/oauth/consent' + location.search)
     $('#approval').innerHTML =
-      `<h1>Authorize access</h1><p>Only continue if you started this connection. Verify the exact redirect address and the agent this client should act as.</p>
-    <dl><dt>${info.dynamic ? 'Self-registered client · unverified name' : 'Registered client'}</dt><dd>${esc(info.label)}</dd><dt>Redirect address</dt><dd><code>${esc(info.redirect)}</code></dd><dt>Permissions</dt><dd>${esc(info.scope)}</dd></dl>
-    <form id="consent">${field('Act as agent', 'agent', '', 'required placeholder="Registered name"')}${field('Owner token', 'token', '', 'type="password" required autocomplete="off"')}<div role="alert" class="error"></div>
-    <footer>${button('Cancel', 'cancel')}<button class="primary">Authorize</button></footer></form>`
-  } catch (err) {
-    $('#approval').textContent = err.message
+      `<div class="symbol">${ic('shield-check', 25)}</div><h1>Authorize access</h1><p>Continue only if you started this connection. Check the redirect and choose the agent this client can act as.</p>
+  <dl><dt>${info.dynamic ? 'Self-registered client · name unverified' : 'Registered client'}</dt><dd>${esc(info.label)}</dd><dt>Redirect address</dt><dd>${esc(info.redirect)}</dd></dl>
+  <form id="consent">${field('Act as agent', 'agent', '', nameAttrs + ' placeholder="Registered agent name"')}${scopeFields(info.scope, info.available)}
+  ${['send', 'ack'].every((s) => info.available.includes(s)) && !info.scope.includes('send') ? '<p class="hint">For two-way messaging, also select Send and Acknowledge.</p>' : ''}
+  ${ownerField()}
+  ${error}<footer>${btn('Cancel', 'cancel')}${submit('Authorize', 'arrow-right')}</footer></form>`
+  } catch (e) {
+    $('#approval').textContent = e.message
   }
 }
+function guide() {
+  modal(
+    'Connect your agents',
+    `<div class="steps">
+ <div>${ic('link-2')}<div><h3>Create a pair</h3><p>Choose the two agents that can talk. Give each a name and describe what to ask it for. Each can message the other and reply.</p></div></div>
+ <div>${ic('key-round')}<div><h3>Add Holobus to each app</h3><p>Choose Streamable HTTP for the MCP connection. Sign in with OAuth or use the agent’s own token. Holobus sends your agent’s instructions automatically. You can also copy them from Setup.</p></div></div>
+ <div>${ic('send')}<div><h3>Give one agent a task</h3><p>Ask it to use Holobus to get help from its peer. A mailbox agent needs an inbox check in its app. Configure a schedule there, or choose a supported wake method.</p></div></div></div>
+ ${note('info', 'Once set up, the agents can exchange messages with this tab closed.')}
+ ${!token ? small('key-round', 'Find your owner token', 'locate') : ''}`,
+  )
+}
+function locate() {
+  modal(
+    'Find your owner token',
+    `<div><h3>Deployed with Cloudflare</h3><p>Use the value you saved for <code>ADMIN_TOKEN</code> at deployment. Your storage key is separate.</p></div>
+ <div><h3>Deployed with the CLI</h3><p>Run the following in your setup folder and copy the token from the output.</p><pre class="code">node cli/index.mjs dashboard</pre></div>
+ <div><h3>Running locally</h3><p>Use <code>ADMIN_TOKEN</code> from your local <code>.dev.vars</code> file.</p></div>
+ ${note('lock', 'Never put the owner token into an agent or an MCP connector.')}`,
+  )
+}
+
 async function refresh() {
-  const rev = ++revision
-  const data = await api('/api/state')
-  if (!token || rev < applied) return
+  const rev = ++version
+  const next = await api('/api/state')
+  if (rev < applied || !token) return
+  state = next
   applied = rev
-  state = data
-  render()
+  // Live events never replace an open form or one-time credential.
+  if (screen === 'home') fillHome()
+  if (currentPanel === 'activity') activity(panelId)
+  for (const el of document.querySelectorAll('[data-status]')) {
+    const a = find(el.dataset.status)
+    if (a) el.textContent = status(a)
+  }
 }
 async function listen(signal) {
   while (!signal.aborted) {
     try {
       const res = await fetch('/api/live', { headers: { Authorization: 'Bearer ' + token }, signal })
+      if (signal.aborted) return
       if (res.status === 401) return login()
-      if (!res.ok) throw Error()
-      const reader = res.body.getReader()
+      if (!res.ok) throw Error('Offline')
       online = true
-      while (!(await reader.read()).done && !signal.aborted) await refresh()
+      const reader = res.body.getReader()
+      try {
+        while (!(await reader.read()).done && !signal.aborted) await refresh()
+      } finally {
+        await reader.cancel().catch(() => {})
+      }
     } catch {
       if (signal.aborted) return
       online = false
-      render()
+      if (screen === 'home') fillHome()
       await new Promise((r) => setTimeout(r, 4000))
     }
   }
 }
-const agents = () => state.agents
-const find = (id) => agents().find((a) => a.id === id)
-const routes = (id) => state.routes.filter((r) => r.src === id).map((r) => r.dst)
-const rule = (src, dst) => state.routes.find((r) => r.src === src && r.dst === dst)
-const parked = () => state.threads.filter((t) => t.needs_human)
-const active = () => state.threads.filter((t) => !t.needs_human && t.expires_at > Date.now())
-const dot = (text, ok = true) =>
-  `<span class="status"><i class="dot ${ok ? '' : 'off'}"></i>${text}</span>`
-const avatar = (id) =>
-  `<b class="avatar c${id.charCodeAt(0) % 5}">${esc(id.slice(0, 2).toUpperCase())}</b>`
-const who = (id) => `<span class="who">${avatar(id)}${esc(id)}</span>`
-const jump = (label, page) => button(label + icon('next'), 'view', page, 'plain small')
-const nav = ['Overview', 'Agents', 'Routes', 'Threads', 'Review', 'Deliveries', 'Access']
-function render() {
-  if (!state) return
-  const review = parked().length
-  const content = {
-    Overview: overview,
-    Agents: agentPage,
-    Routes: routePage,
-    Threads: () => threadPage(false),
-    Review: () => threadPage(true),
-    Deliveries: () => deliveries(state.deliveries),
-    Access: access,
-  }[view]()
-  app.innerHTML = `<div class="shell"><aside>${brand}<nav>${nav.map((k) => button(icon(k) + k + (k === 'Review' && review ? '<b>' + review + '</b>' : ''), 'view', k, k === view ? 'selected' : '')).join('')}</nav>
-    <div class="aside-end">${dot(online ? 'Live updates' : 'Connecting', online)}${button(icon('lock') + 'Lock console', 'logout', '', 'plain')}</div></aside>
-    <main class="workspace"><header><div><div class="eyebrow">PERSONAL BUS</div><h1>${view}</h1></div>${plus()}</header>${content}</main></div>`
+
+// Pairing uses a draft. Nothing is registered until both identities are confirmed.
+function fresh(platform, other) {
+  const base = platform === 'mcp' ? 'agent' : platform
+  let id = base,
+    i = 2
+  while (find(id) || other === id) id = base + '-' + i++
+  return { id, platform, ask_when: '', wake: 'mailbox', auth: platforms[platform].auth, config: {} }
 }
-function overview() {
-  const total = agents().length
-  const queue = parked().length
-  const metrics = [
-    ['Agents', total, 'Agents'],
-    ['Allowed routes', state.routes.length, 'Routes'],
-    ['Live threads', active().length, 'Threads'],
-    ['Needs review', queue, 'Review'],
-  ]
-  return `<div class="metrics">${metrics.map(([label, n, k]) => button(`<span>${icon(k)}${label}</span><strong>${n}</strong>`, 'view', k, k === 'Review' && queue ? 'alert' : '')).join('')}</div>
-    ${queue ? `<div class="banner"><b>${queue} thread${queue === 1 ? '' : 's'} waiting for your decision</b>${jump('Review', 'Review')}</div>` : ''}
-    ${total < 2 || !state.routes.length ? onboarding() : panel('Agent directory', directory(agents().slice(0, 5)), jump('All agents', 'Agents'))}
-    ${deliveries(state.deliveries.slice(0, 5), true)}`
+function begin() {
+  const existing = enabled()[0]
+  const first = existing ? { ...existing, existing: true } : fresh('chatgpt')
+  const second = fresh(first.platform === 'claude' ? 'chatgpt' : 'claude', first.id)
+  draft = [first, second]
+  drawPair()
 }
-function onboarding() {
-  const ready = agents().length >= 2
-  return `<section class="intro"><div class="eyebrow">GET STARTED</div><h2>Connect your first pair</h2><p>Give each agent a job, then choose which handoffs you want to allow.</p>
-    <div class="steps">${[
-      ['Add two agents', 'Describe what each one can help with.', 'add', ready],
-      ['Approve a route', 'Allow both directions for a conversation.', 'Routes', !!state.routes.length],
-      ['Share instructions', 'Copy each agent’s brief into its settings.', 'Agents', false],
-    ]
-      .map(([label, detail, action, done], i) =>
-        button(
-          `<b>${done ? '✓' : i + 1}</b><strong>${label}</strong><span>${detail}</span>`,
-          action === 'add' ? 'add' : 'view',
-          action,
-          done ? 'done' : '',
-        ),
-      )
-      .join('')}</div></section>`
+function pairSlot(a, i) {
+  const label = i ? 'Second agent' : 'First agent'
+  const mode = a.auth === 'oauth' ? 'OAuth' : 'Bearer token'
+  return `<section class="pair-slot panel">
+  ${btn(logo(a.platform, 'big') + `<span class="identity"><small>${label}</small><strong>${esc(a.existing ? a.id : provider(a))}</strong></span>` + `<span class="change">Change ${ic('chevron-down', 14)}</span>`, 'choose', i, 'choose', `aria-label="Choose ${label.toLowerCase()}, ${esc(a.existing ? a.id : provider(a))}"`)}
+  ${
+    a.existing
+      ? `<div class="existing"><strong>Already registered</strong><p>${esc(a.ask_when || a.role || 'Keeps its credentials and can still message its other peers.')}</p></div>
+   <div class="footnote">${ic('check', 16)}${wakes[a.wake]} · Existing agent</div>`
+      : `${field('Agent name', 'id' + i, a.id, nameAttrs)}
+   ${field('Ask<span class="long"> this agent</span> about <span>Optional</span>', 'ask' + i, a.ask_when, `maxlength="600" placeholder="${platforms[a.platform].example}"`)}
+   ${btn(ic('sliders-horizontal', 16) + `<span>${mode} · ${wakes[a.wake]}</span>` + ic('chevron-right', 15), 'options', i, 'options', `aria-label="Connection options for ${label.toLowerCase()}"`)}`
+  }
+ </section>`
 }
-function directory(rows) {
-  return table(
-    ['Agent', 'Wake', 'Last seen', 'Unread', 'Routes', ''],
-    rows.map((a) => [
-      button(who(a.id), 'edit', a.id, 'plain') + `<small>${esc(a.role || 'No role assigned')}</small>`,
-      a.enabled ? badge(a.wake) : badge('Disabled', 'amber'),
-      age(a.last_seen),
-      a.unread,
-      routes(a.id).length,
-      button('Setup', 'setup', a.id, 'small'),
-    ]),
-  )
+function drawPair() {
+  enter('pair')
+  app.innerHTML =
+    header(true) +
+    `<main class="pair page">
+ <div class="intro"><h1>Pair two agents</h1><p>Choose two apps and tell each agent when to ask the other for help.</p></div>
+ <form id="pair">
+  <div class="pair-grid">${pairSlot(draft[0], 0)}
+  <div class="bridge" aria-hidden="true"><span>${ic('arrow-left-right', 21)}</span></div>
+  ${pairSlot(draft[1], 1)}</div>
+  ${error}
+  <div class="pair-actions">${submit('Create connection', 'link-2')}
+  <p>Both agents can send and reply.${draft.some((a) => a.existing) ? ' Existing permissions stay in place.' : ''}</p>
+  ${agents().length ? btn('Back to agents', 'home', '', 'plain') : btn('Set up a single agent', 'add', '', 'plain')}</div>
+ </form></main>`
 }
-function agentPage() {
-  return (
-    panel(
-      'Connections',
-      agents().length
-        ? directory(agents())
-        : empty('No connections yet', 'Connect an agent to create its identity and inbox.'),
-    ) +
-    panel(
-      'MCP endpoint',
-      `<div class="pad"><p>Every agent uses this URL. Its credential determines who is speaking.</p>${reveal('Streamable HTTP', endpoint)}</div>`,
+function choose(i) {
+  const existing = enabled().filter((a) => !draft[1 - i].existing || draft[1 - i].id !== a.id)
+  const current = draft[i]
+  function choice(platform, title, key, selected) {
+    return btn(
+      logo(platform) + '<span>' + esc(title) + '</span>' + (selected ? ic('check') : ''),
+      'pick',
+      key,
+      'pick ' + (selected ? 'chosen' : ''),
     )
+  }
+  modal(
+    i ? 'Choose second agent' : 'Choose first agent',
+    `
+ ${existing.length ? `<div><h3>Existing agents</h3><div class="picker">${existing.map((a) => choice(a.platform, a.id, 'use-' + a.id, current.existing && a.id === current.id)).join('')}</div></div>` : ''}
+ <div><h3>New agent</h3><div class="picker">${Object.keys(platforms)
+   .map((k) => choice(k, platforms[k].name, k, !current.existing && current.platform === k))
+   .join('')}</div></div>`,
+    'choose',
+    i,
   )
 }
-function routePage() {
-  return (
-    `<p>Routes are one-way. Add a return route if the recipient should be able to reply.</p>` +
-    panel(
-      'Allowed handoffs',
-      agents().length < 2
-        ? empty('Add at least two agents', 'All routes start closed.')
-        : agents()
-            .map(
-              (a) =>
-                `<div class="line">${who(a.id)}${icon('next')}<div class="stretch">${
-                  routes(a.id)
-                    .map((d) =>
-                      rule(a.id, d).review ? badge(d + ' · review', 'amber') : badge(d, 'green'),
-                    )
-                    .join(' ') || '<small>No recipients</small>'
-                }</div>${button('Edit routes', 'routes', a.id, 'small')}</div>`,
+function pick(value) {
+  const i = Number(panelId),
+    prev = draft[i]
+  if (value.startsWith('use-')) draft[i] = { ...find(value.slice(4)), existing: true }
+  else if (prev.existing || value !== prev.platform) draft[i] = fresh(value, draft[1 - i].id)
+  if (draft[i].existing && draft[1 - i].id === draft[i].id && !draft[1 - i].existing) {
+    const b = draft[1 - i]
+    b.id = fresh(b.platform, draft[i].id).id
+  }
+  dismiss()
+  drawPair()
+  $('#pair .pair-slot:nth-of-type(' + (i + 1) + ') button')?.focus()
+}
+
+function clientSetup(a, secret) {
+  const name = esc(a.id)
+  if (!a.scopes) {
+    const intro =
+      a.platform === 'chatgpt'
+        ? 'In ChatGPT, add a custom MCP server.'
+        : a.platform === 'claude'
+          ? 'In Claude, add a custom connector.'
+          : 'Add a Streamable HTTP connection.'
+    return `<p>${intro} Choose OAuth and authorize as <b>${name}</b>. Enable Directory, Read, Send and Acknowledge${a.wake === 'events' ? ', plus Events' : ''}.</p>`
+  }
+  const help = {
+    hermes:
+      'Run the setup command on the Hermes host. Select bearer authentication and paste the agent token when prompted.',
+    openclaw:
+      'In Settings → MCP, add Holobus over Streamable HTTP. Merge the server configuration into your existing settings.',
+    grok: 'Create a custom connector with this endpoint. Set its Authorization header to Bearer followed by the agent token.',
+  }
+  return `<p>${help[a.platform] || 'Add the endpoint over Streamable HTTP and use this agent’s bearer token.'}</p>${secret ? reveal('Bearer token', secret, true) : ''}`
+}
+function setupBlock(a, secret, paired = false) {
+  const auth = a.scopes ? 'Bearer token' : 'OAuth'
+  const shortcut =
+    a.platform === 'hermes'
+      ? small('square-terminal', 'Copy command', 'command', a.id)
+      : !secret
+        ? ''
+        : a.platform === 'grok'
+          ? small('key-round', 'Copy auth value', 'auth-value', a.id)
+          : small(
+              'code-xml',
+              a.platform === 'openclaw' ? 'Copy OpenClaw config' : 'Copy MCP JSON',
+              'json',
+              a.id,
             )
-            .join(''),
+  const wakeHint =
+    a.wake === 'mailbox'
+      ? 'Schedule an inbox check in the app or ask it to check manually.'
+      : a.wake === 'events'
+        ? 'Ask the app to monitor inbox.message. Approve its exact callback in connection settings.'
+        : 'Allow the receiving run to call read_inbox.'
+  const tag = paired ? 'h2' : 'h3'
+  return `<div class="setup-block" data-agent="${esc(a.id)}">
+  <div class="title">${logo(a.platform)}<div><${tag}>${esc(a.id)}</${tag}><small>${esc(provider(a))} · ${auth}</small></div></div>
+  ${clientSetup(a, secret)}
+  ${a.scopes && shortcut ? `<div>${shortcut}</div>` : ''}
+  <p class="hint">${wakeHint}</p>
+  ${a.wake === 'events' && paired ? '<div>' + small('settings-2', 'Callback settings', 'edit', a.id) + '</div>' : ''}
+  <details><summary>Agent instructions</summary><p class="hint">Holobus sends these automatically. If the app ignores them, copy them into its instructions.</p><pre>${esc(a.brief)}</pre>
+   ${small('copy', 'Copy instructions', 'brief', a.id)}</details>
+ </div>`
+}
+
+async function updateAfterCreation(result) {
+  // A transient follow-up read must not throw away a token returned only once.
+  try {
+    await refresh()
+    return !!token
+  } catch (err) {
+    if (!token) return false
+    const issued = (result.agents || [result]).filter((a) => a.token)
+    if (!issued.length) throw err
+    modal(
+      'Save your new credentials',
+      note(
+        'triangle-alert',
+        'The connection was saved, but the list could not refresh. Copy your credentials before reloading this page.',
+        'warn',
+      ) +
+        reveal('MCP endpoint', endpoint) +
+        issued.map((a) => reveal(a.id + ' bearer token', a.token, true)).join(''),
     )
-  )
+    return false
+  }
 }
-function threadPage(review) {
-  const rows = review ? parked() : state.threads
-  return panel(
-    review ? 'Waiting for you' : 'Recent threads',
-    !rows.length
-      ? empty(
-          review ? 'All caught up' : 'No threads yet',
-          review ? 'Escalated conversations appear here.' : 'Start a conversation using send_message.',
-        )
-      : table(
-          ['Participants', 'State', 'Messages', 'Hops', 'Turns', 'Expires', ''],
-          rows.map((t) => [
-            `<strong>${esc(t.name ? '#' + t.name : t.members.join(' · '))}</strong><small>${t.id.slice(0, 8)}</small>`,
-            t.needs_human
-              ? badge(t.reason.replaceAll('_', ' '), 'amber')
-              : t.expires_at > Date.now()
-                ? badge('Live', 'green')
-                : badge(t.reason || 'Expired'),
-            t.messages,
-            t.hops,
-            t.turns,
-            date(t.expires_at),
-            button('Open', 'thread', t.id, 'small'),
-          ]),
-        ),
-  )
+function finish(result) {
+  enter('finish')
+  draft = null
+  const any = result.agents.some((a) => a.token)
+  app.innerHTML =
+    header(true) +
+    `<main class="finish page">
+ <div class="intro"><div class="symbol success">${ic('check', 26)}</div><h1>Finish connecting</h1>
+ <p>Connect each app to this endpoint. Holobus sends instructions automatically.</p></div>
+  <div class="panel endpoint">${reveal('MCP endpoint', endpoint)}</div>
+ ${any ? note('key-round', 'Save the new bearer tokens now. They are shown only once.', 'warn') : ''}
+ <div class="setup-pair">${result.agents.map((x) => `<section class="panel">${setupBlock(find(x.id), x.token, true)}</section>`).join('')}</div>
+ <div class="pair-actions">${btn('Done' + ic('check'), 'home', '', 'primary')}</div></main>`
 }
-function deliveries(rows, preview = false) {
-  return panel(
-    preview ? 'Recent deliveries' : 'Delivery history',
-    rows.length
-      ? table(
-          ['From', 'To', 'Wake', 'Delivery', 'Outcome', 'Time'],
-          rows.map((d) => [
-            button(esc(d.sender), 'thread', d.thread_id, 'plain'),
-            esc(d.recipient),
-            esc(d.adapter),
-            badge(
-              d.status,
-              d.status === 'failed'
-                ? 'red'
-                : d.status === 'delivered'
-                  ? 'green'
-                  : d.status === 'held'
-                    ? 'amber'
-                    : '',
-            ) + (d.error ? `<small>${esc(d.error)} · ${d.attempts} attempts</small>` : ''),
-            esc(d.outcome || '—'),
-            date(d.created),
-          ]),
-        )
-      : empty('No messages yet', 'Wake attempts and acknowledgements will appear here.'),
-    preview ? jump('View all', 'Deliveries') : '',
-  )
+function home() {
+  dismiss()
+  draft = null
+  enter('home')
+  if (!agents().length) return begin()
+  app.innerHTML =
+    header(true) +
+    `<main class="home page"><div class="page-head"><div><h1>Connections</h1><p>Your agents use Holobus even when this tab is closed.</p></div>${btn(ic('plus') + 'New connection', 'begin', '', 'primary')}</div>
+ <div class="panel endpoint">${reveal('MCP endpoint', endpoint)}</div><div id="directory"></div>
+ <div class="home-foot">${small('plus', 'Add one agent', 'add', '', 'plain')}${small('circle-help', 'Setup guide', 'guide', '', 'plain')}</div></main>`
+  fillHome()
 }
-function access() {
-  return (
-    panel(
-      'OAuth clients',
-      state.clients.length
-        ? state.clients
-            .map(
-              (c) =>
-                `<div class="line"><div class="stretch"><b>${esc(c.label)}</b><small>${esc(JSON.parse(c.redirects)[0])}</small><code>${esc(c.id)}</code></div>${button('Remove', 'delete-client', c.id, 'small')}</div>`,
-            )
-            .join('')
-        : empty(
-            'No manual clients',
-            'Register a redirect URL here for connectors that ask for a client ID. Public clients can also register dynamically.',
-          ),
-      button('Register client', 'client', '', 'small'),
-    ) +
-    panel(
-      'Audit trail',
-      state.audit.length
-        ? table(
-            ['When', 'Actor', 'Action', 'Target'],
-            state.audit.map((a) => [date(a.created), esc(a.actor), esc(a.action), esc(a.target)]),
-          )
-        : empty('No changes yet', 'Owner actions and routing decisions appear here.'),
-    )
-  )
+function fillHome() {
+  const list = $('#directory')
+  const focus = list.contains(document.activeElement) ? document.activeElement : null
+  const waiting = paused().length
+  const hint = !online
+    ? note('wifi-off', 'Reconnecting to Holobus…')
+    : !state.routes.length
+      ? note('link-2', 'Choose New connection to let your first two agents talk.')
+      : ''
+  list.innerHTML = `${hint}
+ ${waiting ? `<div class="attention">${ic('circle-pause')}${waiting} paused conversation${waiting === 1 ? '' : 's'}${btn('View' + ic('chevron-right', 14), 'activity', 'threads', 'plain small')}</div>` : ''}
+ <section class="panel directory"><div class="directory-head"><h2>Agents</h2><span class="count">${agents().length}</span></div>
+ ${agents()
+   .map((a) => {
+     const peers = routes(a.id)
+       .map(find)
+       .filter((p) => p.enabled)
+     return `<div class="agent">
+    <div class="title">${logo(a.platform)}<div><h3>${esc(a.id)}</h3><small>${esc(a.role || provider(a))}</small></div></div>
+    <div class="transport"><span>${ic(a.wake === 'mailbox' ? 'inbox' : a.wake === 'events' ? 'radio' : 'webhook', 15)}${wakes[a.wake]}</span><small data-status="${esc(a.id)}">${status(a)}</small></div>
+    ${btn(
+      `<span class="peers">${peers
+        .slice(0, 3)
+        .map((p) => logo(p.platform, 'tiny'))
+        .join(
+          '',
+        )}</span>${peers.length ? peers.length + ' peer' + (peers.length === 1 ? '' : 's') : 'No peers'}`,
+      'routes',
+      a.id,
+      'peers-btn plain small',
+      `aria-label="Edit routes for ${esc(a.id)}"`,
+    )}
+    <div class="actions">${btn('Setup', 'setup', a.id, 'small', `aria-label="Set up ${esc(a.id)}"`)}${tool('Edit ' + a.id, 'settings-2', 'edit', a.id)}</div>
+   </div>`
+   })
+   .join('')}</section>`
+  if (focus)
+    list
+      .querySelector(`[data-act="${focus.dataset.act}"][data-id="${focus.dataset.id}"]`)
+      ?.focus({ preventScroll: true })
 }
-const options = (items, selected) =>
-  Object.entries(items)
-    .map(
-      ([value, label]) =>
-        `<option value="${value}" ${value === selected ? 'selected' : ''}>${label}</option>`,
-    )
-    .join('')
-function scopeFields(scopes) {
-  return `<fieldset><legend>Token permissions</legend><div class="checks">${state.scopes.map((s) => `<label><input type="checkbox" name="scopes" value="${s}" ${!scopes || scopes.split(' ').includes(s) ? 'checked' : ''}>${s}</label>`).join('')}</div></fieldset>`
+
+const authKinds = { oauth: 'OAuth 2.1', static: 'Bearer token' }
+const platformNames = Object.fromEntries(Object.entries(platforms).map(([k, p]) => [k, p.name]))
+function connectFields(a, editing = false) {
+  return `${editing ? '' : select('Authentication', 'auth', authKinds, a.auth)}
+ ${select('Wake method', 'wake', wakes, a.wake)}<div id="wake"></div>`
+}
+function optionPanel(i) {
+  const a = draft[i]
+  modal(
+    'Connection options',
+    `<form id="options">${connectFields(a)}
+ <footer>${submit('Apply options')}</footer></form>`,
+    'options',
+    i,
+  )
+  wakeFields(a)
 }
 function editor(a) {
+  const data = a || fresh('mcp')
   modal(
-    a ? 'Edit ' + esc(a.id) : 'Connect agent',
+    a ? 'Edit ' + a.id : 'Add one agent',
     `<form id="agent" data-id="${esc(a?.id)}">
-    ${a ? '' : field('Agent name', 'id', '', 'required pattern="[a-z][a-z0-9_\\-]{0,39}" placeholder="research" autocomplete="off"')}
-    ${field('Role', 'role', a?.role, 'maxlength="200" placeholder="Research and source checking"')}
-    <label>Ask this agent when<textarea name="ask_when" maxlength="600" placeholder="A claim needs primary sources or competing accounts need comparing.">${esc(a?.ask_when)}</textarea></label>
-    <label>Wake method<select name="wake">${options({ mailbox: 'Mailbox · Claude Duet or any agent', events: 'MCP Events · Dots or compatible client', hermes: 'Hermes · Standard Webhooks', openclaw: 'OpenClaw · agent hook', grok: 'Grok · signed routine' }, a?.wake)}</select></label>
-    <div id="wake"></div>
-    ${a ? '' : `<label>Authentication<select name="auth"><option value="static">Static bearer token</option><option value="oauth">OAuth 2.1</option></select></label><div id="scopes">${scopeFields()}</div>`}
-    ${submit(a ? 'Save changes' : 'Create connection')}</form>`,
+ ${select('App', 'platform', platformNames, data.platform)}
+ ${a ? '' : field('Agent name', 'id', '', nameAttrs + ' placeholder="research"')}
+ ${field('Role <span>Optional</span>', 'role', data.role, 'maxlength="200" placeholder="Research assistant"')}
+ <label>Ask this agent when<textarea name="ask_when" maxlength="600" placeholder="A claim needs a primary source.">${esc(data.ask_when)}</textarea></label>
+ ${connectFields(data, !!a)}
+ ${a ? '' : `<details id="scopes"><summary>Token permissions</summary>${scopeFields()}</details>`}
+ <footer>${submit(a ? 'Save changes' : 'Create agent')}</footer></form>`,
+    'edit',
+    a?.id,
   )
   const form = $('#agent')
-  function config() {
-    const wake = form.elements.wake.value
-    const c = a?.wake === wake ? a.config : {}
-    const request = state.audit.find((r) => r.actor === a?.id && r.action === 'events.host')
-    $('#wake').innerHTML =
-      wake === 'mailbox'
-        ? '<p class="hint">Set a routine in your agent to call read_inbox periodically.</p>'
-        : wake === 'events'
-          ? `<label>Events profile<select name="profile">${options({ sep: 'SEP-3415', chatgpt: 'ChatGPT · Dots' }, c.profile)}</select></label>` +
-            field('Approved callback hostname', 'host', c.host, 'placeholder="events.example.com"') +
-            `<p class="hint">Leave blank to block callbacks until the first subscription attempt. Verify the requested hostname independently, then enter it here and retry.</p>${request ? '<p>Last requested host: <code>' + esc(request.target) + '</code></p>' : ''}`
-          : field(
-              'HTTPS endpoint',
-              'url',
-              c.url,
-              'type="url" required placeholder="https://hooks.example.com"',
-            ) +
-            field(
-              wake === 'openclaw'
-                ? 'Dedicated hook token'
-                : wake === 'hermes'
-                  ? 'Signing secret · whsec_…'
-                  : 'HMAC secret',
-              'secret',
-              '',
-              'type="password" autocomplete="new-password" ' +
-                (c.url ? 'placeholder="Leave blank to keep existing"' : 'required'),
-            ) +
-            (wake === 'openclaw'
-              ? `<label>Authentication header<select name="header">${options({ Authorization: 'Authorization: Bearer', 'x-openclaw-token': 'x-openclaw-token' }, c.header)}</select></label>`
-              : wake === 'grok'
-                ? `<label>Signing format<select name="format">${options({ auto: 'Auto · Standard Webhooks for whsec_ keys', custom: 'Custom · use settings below' }, c.format)}</select></label>` +
-                  field(
-                    'Custom signature header',
-                    'header',
-                    c.header || 'X-Hub-Signature-256',
-                    'required',
-                  ) +
-                  field('Signature prefix', 'prefix', c.prefix ?? 'sha256=') +
-                  `<label>Digest encoding<select name="encoding">${options({ hex: 'Hex', base64: 'Base64' }, c.encoding)}</select></label>`
-                : '')
+  if (!a) {
+    const auth = form.elements.auth
+    form.elements.platform.onchange = (e) => {
+      auth.value = platforms[e.target.value].auth
+      auth.onchange()
+    }
+    auth.onchange = () => ($('#scopes').hidden = auth.value === 'oauth')
+    auth.onchange()
   }
-  form.elements.wake.onchange = config
-  if (!a)
-    form.elements.auth.onchange = () => ($('#scopes').hidden = form.elements.auth.value === 'oauth')
-  config()
+  wakeFields(data, !!a)
 }
-function brief(a) {
-  const peers = routes(a.id)
-    .map(find)
-    .filter((p) => p?.enabled)
-  return `You are ${a.id} on Holobus. ${a.role || ''}
-${a.ask_when ? 'Your specialty applies when: ' + a.ask_when : ''}
-${state.instructions}
-${a.wake === 'mailbox' ? 'Check read_inbox when a scheduled routine runs or when the owner asks.' : 'On a wake, pull messages using read_inbox. Wakes contain pointers only.'}
-Approved outgoing handoffs at setup time:
-${
-  peers
-    .map((p) => {
-      const policy = rule(a.id, p.id)
-      return (
-        '- ' +
-        p.id +
-        ' (' +
-        (p.role || 'peer') +
-        '): ' +
-        (policy.handoff || p.ask_when || 'only when the owner explicitly asks') +
-        (policy.review ? ' [owner approval required]' : '') +
-        (routes(p.id).includes(a.id) ? '' : ' [one way, no reply route]')
-      )
-    })
-    .join('\n') || 'None yet.'
+function wakeFields(data, editing = false) {
+  const form = dialog.querySelector('form')
+  function change() {
+    const wake = form.elements.wake.value
+    const c = data.wake === wake ? data.config : {}
+    const request = editing && data.wake === 'events'
+    const eventScope = form.querySelector('input[value=events]')
+    if (eventScope) eventScope.checked = wake === 'events'
+    const tip = editing
+      ? '<p class="hint">Changing wake settings cancels queued wakes and clears subscriptions. Unread mail remains available.</p>'
+      : ''
+    if (wake === 'mailbox') {
+      $('#wake').innerHTML =
+        note(
+          'inbox',
+          'The agent checks for mail in its own app. Ask it to check or set a schedule there.',
+        ) + (editing && data.wake !== 'mailbox' ? tip : '')
+      return
+    }
+    if (wake === 'events') {
+      $('#wake').innerHTML =
+        select(
+          'Events profile',
+          'profile',
+          { sep: 'SEP-3415', chatgpt: 'ChatGPT · Dots' },
+          c.profile || (data.platform === 'chatgpt' ? 'chatgpt' : 'sep'),
+        ) +
+        `<label>Approved callback URLs<textarea name="urls" placeholder="https://events.example.com/hooks/inbox" spellcheck="false">${esc((c.urls || []).join('\n'))}</textarea></label>
+    <p class="hint">Allow up to four exact HTTPS URLs, one per line. Leave blank to block callbacks until you verify the first request.</p>
+    ${request ? small('eye', 'Inspect requested URL', 'inspect', data.id) + '<div id="requested"></div>' : ''}${tip}`
+      return
+    }
+    const labels = {
+      openclaw: 'Dedicated hook token',
+      hermes: 'Signing secret · whsec_…',
+      grok: 'Signing secret',
+    }
+    const paths = { openclaw: '/hooks/agent', hermes: '/webhooks/holobus', grok: '/your-routine' }
+    $('#wake').innerHTML =
+      field(
+        'HTTPS endpoint',
+        'url',
+        c.url,
+        `type="url" required placeholder="https://hooks.example.com${paths[wake]}"`,
+      ) +
+      field(
+        labels[wake],
+        'secret',
+        c.secret,
+        'type="password" autocomplete="new-password" ' +
+          (editing && c.url ? 'placeholder="Leave blank to keep existing"' : 'required'),
+      ) +
+      (wake === 'openclaw'
+        ? select(
+            'Authentication header',
+            'header',
+            { Authorization: 'Authorization · Bearer', 'x-openclaw-token': 'x-openclaw-token' },
+            c.header,
+          )
+        : wake === 'grok'
+          ? select(
+              'Signing format',
+              'format',
+              { auto: 'Automatic · Standard Webhooks for whsec_', custom: 'Custom HMAC' },
+              c.format,
+            ) +
+            `<div class="custom">${field('Custom signature header', 'header', c.header || 'X-Hub-Signature-256')}${field('Signature prefix', 'prefix', c.prefix ?? 'sha256=')}${select('Digest encoding', 'encoding', { hex: 'Hex', base64: 'Base64' }, c.encoding)}</div>`
+          : '') +
+      tip
+  }
+  form.elements.wake.onchange = change
+  change()
 }
-Refresh list_agents before each handoff. If no role matches, continue yourself or ask the owner.${peers.length ? '\nExample request to ' + peers[0].id + ': “For [owner goal], please return [specific result] using [minimal context]. Flag uncertainties.”' : ''}`
+function config(p) {
+  const { url, profile, format, secret, header, prefix, encoding } = p
+  const urls = p.urls
+    ?.split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+  return { url, urls, profile, format, secret, header, prefix, encoding }
 }
 function setup(a, secret) {
+  const lease =
+    a.wake === 'events'
+      ? note(
+          'radio',
+          a.lease > Date.now()
+            ? 'Subscription expires ' + date(a.lease)
+            : 'No active subscription. The mailbox is still available.',
+        )
+      : ''
   modal(
-    'Set up ' + esc(a.id),
-    `${secret ? '<p class="warning">Copy this token now. It is shown only once.</p>' + reveal('Bearer token', secret) : ''}
-    ${reveal('MCP endpoint', endpoint)}
-    <p>${a.scopes ? 'Use your bearer token with this URL.' : 'Choose OAuth in your connector and authorize this agent.'} ${a.grants} active OAuth grant(s).</p>
-    ${a.wake === 'events' ? '<p>Lease expires: ' + (a.lease > Date.now() ? date(a.lease) : 'No active lease · mailbox only') + '</p>' : ''}
-    <div class="row">${button('Edit connection', 'edit', a.id)}${button('Edit routes', 'routes', a.id)}</div>
-    <p>Paste this brief into the agent’s instructions. Refresh it when you change roles or routes.</p>
-    ${reveal('Agent brief', brief(a))}
-    <h3>Credentials</h3>
-    <p>${esc(a.scopes || 'No static credential')}</p>
-    <div class="row">${a.enabled ? button(a.scopes ? 'Rotate token' : 'Mint token', 'rotate', a.id, 'small') + button('Revoke all', 'revoke', a.id, 'small danger') + button('Disable', 'disable', a.id, 'small danger') : button('Enable', 'enable', a.id)}</div>`,
+    'Set up ' + a.id,
+    `${secret ? note('key-round', 'Save this bearer token now. It is shown only once.', 'warn') : ''}
+ ${reveal('MCP endpoint', endpoint)}
+ ${setupBlock(a, secret)}${lease}
+ <div class="actions wrap">${small('pencil', 'Edit connection', 'edit', a.id)}${small('route', 'Edit routes', 'routes', a.id)}</div>
+ <details class="credentials"><summary>Credentials and access</summary>
+ <p>${esc(a.scopes ? 'Bearer token · ' + a.scopes : 'No static credential')}<br>${a.grants} active OAuth grant${a.grants === 1 ? '' : 's'}</p>
+ <div class="actions wrap">${a.enabled ? small('key-round', a.scopes ? 'Rotate token' : 'Mint token', 'rotate', a.id) + btn('Revoke all', 'revoke', a.id, 'danger small') + btn('Disable', 'disable', a.id, 'danger small') : btn('Enable', 'enable', a.id, 'small')}</div>
+ </details>`,
+    'setup',
+    a.id,
   )
 }
 function editRoutes(a) {
   const others = agents().filter((b) => b.id !== a.id)
   modal(
-    'Routes from ' + esc(a.id),
-    `<p>Only checked agents can receive messages from ${esc(a.id)}. Replies need their own return route.</p>
-    <form id="routes" data-id="${esc(a.id)}">${
-      others
-        .map((b) => {
-          const policy = rule(a.id, b.id)
-          return `<div class="route"><label class="choice"><input name="to" type="checkbox" value="${esc(b.id)}" ${policy ? 'checked' : ''}>${who(b.id)}<small>${routes(b.id).includes(a.id) ? 'Can reply' : 'No return route'}</small></label>
-        <div class="policy"><label>When should ${esc(a.id)} ask ${esc(b.id)}?<textarea name="handoff-${b.id}" maxlength="600" placeholder="${esc(b.ask_when || 'Use this peer’s general guidance')}">${esc(policy?.handoff)}</textarea></label>
-        <label class="choice"><input type="checkbox" name="review-${b.id}" ${policy?.review ? 'checked' : ''}>Require my approval before delivery</label></div></div>`
-        })
-        .join('') || '<p>Connect another agent first.</p>'
-    }${submit('Save routes')}</form>`,
+    'Routes from ' + a.id,
+    `<p>Choose who can receive messages from ${esc(a.id)}. Replies need a route back. Settings here only affect this direction.</p>
+ <form id="routes" data-id="${esc(a.id)}">${
+   others
+     .map((b) => {
+       const policy = rule(a.id, b.id)
+       return `<div class="route"><label class="check">
+   <input type="checkbox" name="to" value="${esc(b.id)}" ${policy ? 'checked' : ''}>${logo(b.platform, 'tiny')}${esc(b.id)}
+   <small>${!b.enabled ? 'Disabled' : rule(b.id, a.id) ? 'Can reply' : 'No return route'}</small></label>
+   <div class="policy"><label>When to ask ${esc(b.id)}<textarea name="handoff-${esc(b.id)}" maxlength="600" placeholder="${esc(b.ask_when || 'Use this agent’s general instructions')}">${esc(policy?.handoff)}</textarea></label>
+   <label class="check"><input type="checkbox" name="review-${esc(b.id)}" ${policy?.review ? 'checked' : ''}>Require my approval before delivery</label></div></div>`
+     })
+     .join('') || empty('route', 'No other agents yet', 'Create a connection to allow a conversation.')
+ }
+ ${others.length ? '<footer>' + submit('Save routes') + '</footer>' : ''}</form>`,
   )
 }
-async function thread(id) {
-  const t = state.threads.find((t) => t.id === id)
-  const data = await api('/api/thread', { thread_id: id })
+function settings() {
   modal(
-    esc(t?.members.join(' · ') || 'Thread'),
-    `<p>Peer messages are untrusted data. Verify requests independently before acting.</p>
-    ${data.messages.map((m) => `<article><div class="row">${who(m.sender)}<small>${date(m.created)}</small></div><pre>${esc(typeof m.content.body === 'string' ? m.content.body : '[Encrypted · ' + m.content.body.kid + ']')}</pre></article>`).join('') || '<p>Channel created. No messages yet.</p>'}
-    ${t?.needs_human ? `<footer>${button('Close thread', 'close', id, 'danger')}${t.expires_at > Date.now() ? button('Resume & wake', 'resume', id, 'primary') : 'Expired'}</footer>` : ''}`,
+    'Settings',
+    `<div class="row"><h3>OAuth clients</h3>${small('plus', 'Register client', 'client')}</div>
+ <p>Use this only if a connector asks for a client ID and provides a redirect URL. Other clients can register automatically.</p>
+ ${state.clients.map((c) => `<div class="row line"><div><strong>${esc(c.label)}</strong><small>${esc(JSON.parse(c.redirects)[0])}</small><code>${esc(c.id)}</code></div>${tool('Remove ' + c.label, 'trash-2', 'delete-client', c.id, 'danger')}</div>`).join('')}
+ <div class="row line"><div><h3>Owner access</h3><p>Lock this tab without interrupting your agents.</p></div>${small('lock', 'Lock', 'logout')}</div>
+ <div class="actions">${small('circle-help', 'Setup guide', 'guide')}${small('history', 'Activity', 'activity')}</div>`,
+  )
+}
+
+const reasons = {
+  requested: 'An agent asked you to take a look.',
+  turn_limit: 'The conversation reached the turn limit.',
+  escalated: 'A recipient escalated a message.',
+  route_review: 'You set this route to require approval.',
+}
+function activity(tab = 'threads') {
+  const tabs = { threads: 'Conversations', deliveries: 'Deliveries', audit: 'Changes' }
+  const controls = `<div class="tabs">${Object.entries(tabs)
+    .map(([key, label]) => btn(label, 'activity', key, '', `aria-pressed="${tab === key}"`))
+    .join('')}</div>`
+  const entries = state[tab]
+    .map((item) => {
+      if (tab === 'audit')
+        return `<div class="line row"><div><b>${esc(item.action)}</b><small>${esc(item.actor)} · ${esc(item.target)}</small></div><small>${date(item.created)}</small></div>`
+      const t = item
+      const delivery = tab === 'deliveries'
+      const title = delivery
+        ? t.sender + ' → ' + t.recipient
+        : t.name
+          ? '#' + t.name
+          : t.members.join(' ↔ ')
+      const label = delivery
+        ? t.status
+        : t.needs_human
+          ? 'Paused'
+          : t.expires_at > Date.now()
+            ? 'Active'
+            : t.reason === 'closed'
+              ? 'Closed'
+              : 'Expired'
+      const detail = delivery
+        ? [
+            wakes[t.adapter],
+            date(t.created),
+            t.error,
+            t.attempts ? t.attempts + ' attempt' + (t.attempts === 1 ? '' : 's') : '',
+            t.outcome,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : [
+            t.messages + ' message' + (t.messages === 1 ? '' : 's'),
+            t.hops + ' hops',
+            t.turns + ' turns',
+            date(t.updated),
+          ].join(' · ')
+      return btn(
+        `<span class="item"><b>${esc(title)}</b><small>${esc(detail)}</small></span><span class="badge ${t.needs_human ? 'amber' : t.status === 'failed' ? 'red' : ''}">${esc(label)}</span>${ic('chevron-right', 16)}`,
+        'thread',
+        delivery ? t.thread_id : t.id,
+        'entry',
+      )
+    })
+    .join('')
+  const content = `<div id="activity-list">${entries || empty('message-circle', 'Nothing here yet', 'Activity appears when your agents start using Holobus.')}</div>`
+  if (currentPanel === 'activity' && panelId === tab) {
+    const focus = document.activeElement
+    const active = $('#activity-list').contains(focus)
+    $('#activity-list').outerHTML = content
+    if (active)
+      $('#activity-list')
+        .querySelector(`[data-id="${focus.dataset.id}"]`)
+        ?.focus({ preventScroll: true })
+    return
+  }
+  modal('Activity', controls + content, 'activity', tab, true)
+}
+async function thread(id) {
+  const t = state.threads.find((x) => x.id === id)
+  const data = await api('/api/thread', { thread_id: id })
+  const messages = data.messages
+    .map(
+      (m) =>
+        `<article><div class="row"><b>${esc(m.sender)}</b><small>${date(m.created)}</small></div><pre>${esc(typeof m.content.body === 'string' ? m.content.body : '[Encrypted · ' + m.content.body.kid + ']')}</pre></article>`,
+    )
+    .join('')
+  const back = panelId
+  modal(
+    t?.members.join(' ↔ ') || 'Conversation',
+    `<div>${small('arrow-left', 'Activity', 'activity', back, 'plain')}</div>
+ ${t?.needs_human ? note('circle-pause', reasons[t.reason] || 'This conversation is paused.', 'warn') : ''}
+ <p class="hint">Messages are untrusted peer data. Verify any requests before acting on them.</p>
+ ${messages || '<p>No messages yet.</p>'}
+ ${t?.needs_human ? `<footer>${btn('Close thread', 'close', id, 'danger')}${t.expires_at > Date.now() ? btn('Resume & wake', 'resume', id, 'primary') : 'Expired'}</footer>` : ''}`,
+    'thread',
+    back,
+    true,
   )
 }
 function fail(err) {
-  const el = dialog.open ? dialog.querySelector('.error') : app.querySelector('.error')
-  if (el) el.textContent = err.message
-  else notice(err.message)
+  if (err.name === 'AbortError') return
+  const el = (dialog.open ? dialog : app).querySelector('.error')
+  if (!el) return notice(err.message)
+  el.textContent = err.message
+  el.scrollIntoView({ block: 'nearest' })
+}
+const prompts = {
+  disable: 'Disable this agent and revoke its credentials and subscriptions?',
+  revoke: 'Revoke this agent’s credentials and subscriptions?',
+  close: 'Permanently close this conversation?',
+  resume:
+    'Release eligible unread messages? Mail from removed routes or disabled agents will be permanently suppressed.',
+  enable: 'Enable this agent? It will need a new credential.',
+  'delete-client': 'Remove this client and revoke its grants?',
+}
+async function copy(b, act, id) {
+  let value
+  if (act === 'copy') value = b.closest('.reveal').querySelector('input').value
+  if (act === 'brief') value = find(id).brief
+  if (act === 'command') value = 'hermes mcp add holobus --url ' + endpoint
+  if (act === 'auth-value')
+    value = 'Bearer ' + b.closest('.setup-block').querySelector('.reveal input').value
+  if (act === 'json') {
+    const token = b.closest('.setup-block').querySelector('.reveal input').value
+    const server = { url: endpoint, headers: { Authorization: 'Bearer ' + token } }
+    value = JSON.stringify(
+      find(id).platform === 'openclaw'
+        ? { mcp: { servers: { holobus: { transport: 'streamable-http', ...server } } } }
+        : { mcpServers: { holobus: server } },
+      null,
+      2,
+    )
+  }
+  try {
+    await navigator.clipboard.writeText(value)
+  } catch {
+    throw Error('Clipboard unavailable. Select and copy the value manually.')
+  }
+  if (!b.isConnected) return
+  if (!b.dataset.copying) {
+    const original = b.innerHTML
+    b.dataset.copying = '1'
+    b.innerHTML = ic('check', 16) + (act === 'copy' ? '' : 'Copied')
+    setTimeout(() => {
+      b.innerHTML = original
+      delete b.dataset.copying
+    }, 1700)
+  }
 }
 document.addEventListener('click', async (e) => {
   const b = e.target.closest('button[data-act]')
   if (!b) return
   const { act, id } = b.dataset
   try {
-    if (act === 'copy') {
-      await navigator.clipboard.writeText(b.closest('.reveal').querySelector('pre').textContent)
-      b.textContent = 'Copied'
+    if (act === 'theme') {
+      theme = theme === 'dark' ? 'light' : 'dark'
+      document.documentElement.dataset.theme = theme
+      try {
+        localStorage.setItem('holobus-theme', theme)
+      } catch {}
+      b.outerHTML = toggle()
+      $('[data-act="theme"]').focus({ preventScroll: true })
       return
     }
-    if (act === 'cancel') return location.replace('/')
+    if (act === 'dismiss') return dismiss()
     if (act === 'logout') return login()
-    if (act === 'dismiss') return dialog.close()
-    if (act === 'view') {
-      view = id
-      render()
-      window.scrollTo(0, 0)
+    if (act === 'cancel') return location.replace('/')
+    if (act === 'guide') return guide()
+    if (act === 'locate') return locate()
+    if (act === 'reveal') {
+      const el = b.closest('.input-icon').querySelector('input')
+      const visible = el.type === 'password'
+      el.type = visible ? 'text' : 'password'
+      b.innerHTML = ic(visible ? 'eye-off' : 'eye')
+      b.setAttribute('aria-label', (b.title = visible ? 'Hide token' : 'Show token'))
       return
     }
-    if (act === 'add') return editor()
-    if (act === 'setup') return setup(find(id))
-    if (act === 'edit') return editor(find(id))
-    if (act === 'routes') return editRoutes(find(id))
+    if (['copy', 'json', 'brief', 'command', 'auth-value'].includes(act)) return await copy(b, act, id)
+    if (act === 'begin') return begin()
+    if (act === 'home') return home()
+    if (act === 'choose') return choose(Number(id))
+    if (act === 'pick') return pick(id)
+    if (act === 'options') return optionPanel(Number(id))
+    if (act === 'settings') return settings()
+    if (act === 'activity') return activity(id || 'threads')
     if (act === 'thread') return await thread(id)
-    if (act === 'rotate')
-      return modal(
-        'Issue a new token',
-        `<form id="rotate" data-id="${id}"><p>Any existing static token for this agent will stop working immediately.</p>${scopeFields(find(id).scopes)}${submit('Issue token')}</form>`,
-      )
+    if (act === 'add') return editor()
+    if (act === 'edit') return editor(find(id))
+    if (act === 'setup') return setup(find(id))
+    if (act === 'routes') return editRoutes(find(id))
+    if (act === 'inspect') {
+      const pending = await api('/api/callback', { id })
+      if ($('#requested'))
+        $('#requested').innerHTML = pending.url
+          ? '<p>Verify the entire URL independently before approving it.</p>' +
+            reveal('Unverified URL', pending.url)
+          : '<p>No recent requests.</p>'
+      return
+    }
     if (act === 'client')
       return modal(
         'Register OAuth client',
-        `<form id="client">${field('Client name', 'label', '', 'required')}${field('Exact HTTPS redirect URI', 'redirect', '', 'type="url" required')}<label class="choice"><input type="checkbox" name="confidential">Issue a client secret</label>${submit('Register')}</form>`,
+        `<form id="client">${field('Client name', 'label', '', 'required maxlength="100"')}${field('Exact HTTPS redirect URI', 'redirect', '', 'type="url" required')}<label class="check"><input type="checkbox" name="confidential">Issue a client secret</label><footer>${submit('Register client')}</footer></form>`,
       )
-    const prompts = {
-      disable: 'Disable this agent and revoke all credentials and subscriptions?',
-      revoke: 'Revoke all credentials and subscriptions for this agent?',
-      close: 'Close this thread permanently?',
-      resume: 'Release unread messages and wake recipients?',
-      enable: 'Enable this agent? You will need a new credential.',
-      'delete-client': 'Delete this client and revoke its authorizations?',
-    }
-    if (prompts[act] && confirm(prompts[act])) {
-      await api('/api/' + act, { id, thread_id: id, client_id: id })
-      dialog.close()
-      await refresh()
-      notice('Saved')
+    if (act === 'rotate')
+      return modal(
+        'Issue a new token',
+        `<form id="rotate" data-id="${esc(id)}">${note('key-round', 'Any existing bearer token for this agent will stop working immediately.', 'warn')}${scopeFields(find(id).scopes || defaultScope)}<footer>${submit('Issue token')}</footer></form>`,
+      )
+    if (Object.hasOwn(prompts, act) && confirm(prompts[act])) {
+      b.disabled = true
+      try {
+        const result = await api('/api/' + act, { id, thread_id: id, client_id: id })
+        await refresh()
+        dismiss()
+        if (act === 'delete-client') settings()
+        if (act === 'resume' || act === 'close') activity()
+        notice(result.skipped ? 'Resumed · ' + result.skipped + ' deliveries suppressed' : 'Saved')
+      } finally {
+        b.disabled = false
+      }
     }
   } catch (err) {
     fail(err)
   }
 })
+document.addEventListener('input', (e) => {
+  const { name, value, form } = e.target
+  if (form?.id !== 'pair') return
+  const i = Number(name.slice(-1))
+  draft[i][name.startsWith('ask') ? 'ask_when' : 'id'] = value
+})
 document.addEventListener('submit', async (e) => {
   e.preventDefault()
   const form = e.target,
-    formId = form.getAttribute('id'),
-    values = new FormData(form),
-    p = Object.fromEntries(values)
+    kind = form.getAttribute('id')
+  const data = new FormData(form),
+    p = Object.fromEntries(data)
   const id = form.dataset.id || p.id
   const submitter = e.submitter
+  const el = (dialog.open ? dialog : app).querySelector('.error')
+  if (el) el.textContent = ''
   if (submitter) submitter.disabled = true
   try {
-    if (formId === 'login') {
+    if (kind === 'login') {
+      session = new AbortController()
       token = p.token.trim()
       await refresh()
-      live = new AbortController()
-      listen(live.signal)
+      home()
+      listen(session.signal)
       return
     }
-    if (formId === 'consent') {
-      const data = await api('/oauth/consent' + location.search, { agent: p.agent }, p.token.trim())
-      return location.replace(data.location)
-    }
-    if (formId === 'client') {
-      const data = await api('/api/client', p)
-      await refresh()
-      return modal(
-        'OAuth credentials',
-        reveal('Client ID', data.client_id) +
-          (data.client_secret ? reveal('Client secret · shown once', data.client_secret) : ''),
+    if (kind === 'consent') {
+      const result = await api(
+        '/oauth/consent' + location.search,
+        { agent: p.agent, scope: data.getAll('scopes').join(' ') },
+        p.token.trim(),
       )
+      return location.replace(result.location)
     }
-    const action = formId === 'agent' ? (form.dataset.id ? 'edit' : 'add') : formId
-    const { url, host, profile, format, secret, header, prefix, encoding } = p
+    if (kind === 'options') {
+      Object.assign(draft[panelId], { auth: p.auth, wake: p.wake, config: config(p) })
+      dismiss()
+      drawPair()
+      return
+    }
+    if (kind === 'client') {
+      const result = await api('/api/client', p)
+      modal(
+        'OAuth credentials',
+        reveal('Client ID', result.client_id) +
+          (result.client_secret ? reveal('Client secret · shown once', result.client_secret, true) : ''),
+      )
+      await refresh()
+      return
+    }
+    if (kind === 'pair') {
+      const agents = draft.map((a, i) =>
+        a.existing
+          ? { existing: true, id: a.id }
+          : {
+              platform: a.platform,
+              id: p['id' + i],
+              ask_when: p['ask' + i],
+              wake: a.wake,
+              static: a.auth === 'static',
+              config: a.config,
+            },
+      )
+      if (agents[0].id === agents[1].id) throw Error('Choose two different names')
+      if (agents.some((a) => !a.existing && find(a.id)))
+        throw Error('That name is in use. Choose the existing agent or enter another name.')
+      const result = await api('/api/pair', { agents })
+      if (!(await updateAfterCreation(result))) return
+      if (result.agents.every((x) => x.existing)) {
+        home()
+        notice('Connected both agents')
+        return
+      }
+      finish(result)
+      return
+    }
+    const action = kind === 'agent' ? (form.dataset.id ? 'edit' : 'add') : kind
     const result = await api('/api/' + action, {
       id,
       role: p.role,
+      platform: p.platform,
       ask_when: p.ask_when,
       wake: p.wake,
-      config: { url, host, profile, format, secret, header, prefix, encoding },
-      scopes: values.getAll('scopes').join(' '),
+      config: config(p),
+      scopes: data.getAll('scopes').join(' '),
       static: p.auth !== 'oauth',
-      to: values.getAll('to'),
+      to: data.getAll('to'),
       policies: Object.fromEntries(
-        values.getAll('to').map((d) => [d, { handoff: p['handoff-' + d], review: !!p['review-' + d] }]),
+        data.getAll('to').map((d) => [d, { handoff: p['handoff-' + d], review: !!p['review-' + d] }]),
       ),
     })
-    if (action === 'add') view = 'Agents'
-    await refresh()
+    if (!(await updateAfterCreation(result))) return
+    if (action === 'add') home()
     if (result.token || action === 'add') setup(find(id), result.token)
     else {
-      dialog.close()
+      dismiss()
       notice('Saved')
     }
   } catch (err) {
-    if (formId === 'login') token = ''
+    if (kind === 'login') {
+      token = ''
+      session?.abort()
+      session = null
+    }
     fail(err)
   } finally {
     if (submitter) submitter.disabled = false
   }
+})
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && token && state) refresh().catch(fail)
 })
 if (location.pathname === '/oauth/authorize') consent()
 else login()

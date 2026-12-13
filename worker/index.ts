@@ -1,10 +1,11 @@
 import { DurableObject } from 'cloudflare:workers'
 import { manage, snapshot } from './admin.ts'
-import { metadata, oauth } from './auth.ts'
-import { bearer, check, encode, Fault, json, owner, parse, Store, type Env } from './core.ts'
-import { mcp } from './mcp.ts'
+import { authenticate, metadata, oauth } from './auth.ts'
+import { bearer, check, encode, Fault, json, owner, parse, limited, Store, type Env } from './core.ts'
+import { mcp, unauthorized } from './mcp.ts'
 import { Router } from './tools.ts'
-import { deliver } from './wake.ts'
+import { ProtectedStore } from './storage.ts'
+import { deliver, settleBursts } from './wake.ts'
 
 export async function dispatch(
   req: Request,
@@ -15,7 +16,6 @@ export async function dispatch(
 ) {
   const { pathname: path, origin } = new URL(req.url)
   try {
-    if (path === '/mcp') return await mcp(req, router, changed)
     if (path.startsWith('/oauth/')) return await oauth(req, router.db, env)
     await owner(env, bearer(req))
     if (path === '/api/state' && req.method === 'GET') return json(await snapshot(router))
@@ -23,30 +23,73 @@ export async function dispatch(
     check(req.method === 'POST' && path.startsWith('/api/'), 'Not found', 404)
     const action = path.slice(5)
     const result = await manage(router, action, await parse(req))
-    if (action !== 'thread') changed()
+    if (!['thread', 'callback'].includes(action)) changed()
     return json({ ...result, mcp: origin + '/mcp' })
   } catch (err) {
-    const e = err instanceof Fault ? err : new Fault('Internal error', 500)
-    return json(
-      {
-        error:
-          path.startsWith('/oauth/') && !/^[a-z_]+$/.test(e.message) ? 'invalid_request' : e.message,
-        error_description: e.message,
-      },
-      e.status,
-    )
+    return failure(path, err)
+  }
+}
+function failure(path: string, err: unknown) {
+  const e = err instanceof Fault ? err : new Fault('Internal error', 500)
+  return json(
+    {
+      error: path.startsWith('/oauth/') && !/^[a-z_]+$/.test(e.message) ? 'invalid_request' : e.message,
+      error_description: e.message,
+    },
+    e.status,
+  )
+}
+
+async function atEdge(req: Request, env: Env, path: string) {
+  const key = 'holobus:' + (req.headers.get('CF-Connecting-IP') || 'unknown')
+  const over = async (binding: RateLimit) => !(await binding.limit({ key })).success
+  const denied = () => json({ error: 'rate_limit_exceeded' }, 429, { 'Retry-After': '60' })
+  const db = new Store(env.DB)
+  try {
+    const approval = path === '/oauth/consent' && req.method === 'POST'
+    if (path === '/mcp') {
+      if (await over(env.MCP_LIMIT)) return denied()
+      // Reject unknown credentials here. Recheck inside the queue after any
+      // preceding revocations before granting access to a tool.
+      if (!(await authenticate(db, req, false))) return unauthorized(req)
+    } else if (path.startsWith('/api/') || approval) {
+      try {
+        await owner(env, bearer(req))
+      } catch (err) {
+        if (err instanceof Fault && err.status === 401 && (await over(env.OWNER_FAILURE_LIMIT)))
+          return denied()
+        throw err
+      }
+    } else {
+      if (!['/oauth/register', '/oauth/token', '/oauth/revoke', '/oauth/consent'].includes(path))
+        return json({ error: 'not_found' }, 404)
+      if (await over(path === '/oauth/register' ? env.REGISTER_LIMIT : env.TOKEN_LIMIT)) return denied()
+      return await oauth(req, db, env)
+    }
+    // Even a slow authenticated upload must not occupy the single writer.
+    if (req.method === 'POST') {
+      const body = await limited(req)
+      req = new Request(req, { body })
+    }
+    return env.BUS.get(env.BUS.idFromName('personal')).fetch(req)
+  } catch (err) {
+    return failure(path, err)
   }
 }
 
 // A personal bus has a single serialization boundary, including cross-thread
-// quotas, code redemption and channel fan-out. No process-local lock in the Worker.
+// quotas and channel fan-out. OAuth redemption is atomic in D1 at the edge.
 export class Bus extends DurableObject<Env> {
   router: Router
   tail = Promise.resolve()
   listeners = new Set<ReadableStreamDefaultController<Uint8Array>>()
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
-    this.router = new Router(new Store(env.DB), async () => {
+    const relay =
+      env.RELAY_URL !== undefined || env.RELAY_KEY !== undefined
+        ? { url: env.RELAY_URL || '', key: env.RELAY_KEY || '' }
+        : undefined
+    this.router = new Router(new ProtectedStore(env.DB, env.STORAGE_KEY, relay), async () => {
       const current = await ctx.storage.getAlarm()
       const due = Date.now() + 1600
       if (!current || current > due) await ctx.storage.setAlarm(due)
@@ -91,15 +134,24 @@ export class Bus extends DurableObject<Env> {
     })
   }
   fetch(req: Request) {
-    return this.serialize(() =>
+    const path = new URL(req.url).pathname
+    if (path === '/mcp')
+      return mcp(
+        req,
+        this.router,
+        () => this.publish(),
+        (task) => this.serialize(task),
+      )
+    const handle = () =>
       dispatch(
         req,
         this.env,
         this.router,
         () => this.publish(),
         () => this.live(),
-      ),
-    )
+      )
+    if (req.method === 'GET' || path === '/api/thread' || path === '/api/callback') return handle()
+    return this.serialize(handle)
   }
   async alarm() {
     const db = this.router.db
@@ -112,6 +164,7 @@ export class Bus extends DurableObject<Env> {
     // Do not lock the mailbox while receivers call back into read_inbox.
     await Promise.all(jobs.map((j) => deliver(db, j.id)))
     await this.serialize(async () => {
+      await settleBursts(db)
       const next = await db.one("SELECT min(due) due FROM deliveries WHERE status='pending'")
       if (next?.due) await this.ctx.storage.setAlarm(Math.max(Date.now() + 100, next.due))
       if (jobs.length) this.publish()
@@ -138,9 +191,20 @@ export default {
         !req.headers.get('content-type')?.toLowerCase().startsWith('application/json')
       )
         return json({ error: 'Expected application/json' }, 415)
-      return env.BUS.get(env.BUS.idFromName('personal')).fetch(req)
+      return atEdge(req, env, pathname)
     }
-    if (!['/', '/oauth/authorize', '/app.js', '/style.css', '/logo.svg'].includes(pathname))
+    if (
+      ![
+        '/',
+        '/oauth/authorize',
+        '/app.js',
+        '/ui.js',
+        '/icons.js',
+        '/style.css',
+        '/logo.svg',
+        '/geist.woff2',
+      ].includes(pathname)
+    )
       return new Response('Not found', { status: 404 })
     const file = pathname === '/oauth/authorize' ? '/' : pathname
     const asset = await env.ASSETS.fetch(new URL(file, origin))

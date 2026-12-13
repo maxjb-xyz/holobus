@@ -1,11 +1,16 @@
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare'
 import { build } from 'esbuild'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 export const admin = randomBytes(32).toString('hex')
 export const origin = 'https://bus.example.org'
-export async function boot() {
+export async function boot({
+  limit,
+  storageKey = randomBytes(32).toString('base64url'),
+  relay,
+  onChallenge,
+} = {}) {
   const deliveries = []
   const { outputFiles } = await build({
     entryPoints: ['worker/index.ts'],
@@ -21,7 +26,21 @@ export async function boot() {
       script: outputFiles[0].text,
       compatibilityDate: '2026-02-01',
       compatibilityFlags: ['global_fetch_strictly_public'],
-      bindings: { ADMIN_TOKEN: admin },
+      bindings: {
+        ADMIN_TOKEN: admin,
+        STORAGE_KEY: storageKey,
+        ...(relay ? { RELAY_KEY: relay.key, RELAY_URL: relay.url } : {}),
+      },
+      ratelimits: Object.fromEntries(
+        [
+          ...readFileSync('wrangler.toml', 'utf8').matchAll(
+            /\[\[ratelimits\]\]\s+name = "([^"]+)"\s+namespace_id = "(\d+)"\s+simple = \{ limit = (\d+), period = (\d+) \}/g,
+          ),
+        ].map(([, name, namespace_id, count, period]) => [
+          name,
+          { namespace_id, simple: { limit: limit ?? Number(count), period: Number(period) } },
+        ]),
+      ),
       d1Databases: ['DB'],
       durableObjects: { BUS: { className: 'Bus', useSQLite: true } },
       serviceBindings: {
@@ -31,7 +50,9 @@ export async function boot() {
           return new Response(readFileSync('dashboard' + (path === '/' ? '/index.html' : path)), {
             headers: {
               'Content-Type':
-                { css: 'text/css', js: 'text/javascript', svg: 'image/svg+xml' }[ext] || 'text/html',
+                { css: 'text/css', js: 'text/javascript', svg: 'image/svg+xml', woff2: 'font/woff2' }[
+                  ext
+                ] || 'text/html',
             },
           })
         },
@@ -50,8 +71,12 @@ export async function boot() {
           })
         }
         const body = await req.text()
+        if (relay) return relay.receive(url.href, body)
         const data = JSON.parse(body)
         deliveries.push({ url: url.href, headers: Object.fromEntries(req.headers), data, body })
+        if (data.challenge && onChallenge) await onChallenge()
+        if (url.pathname === '/first-fails' && deliveries.filter((d) => d.url === url.href).length === 1)
+          return new Response(null, { status: 413 })
         if (url.pathname === '/redirect') return Response.redirect('https://forbidden.example.org/')
         if (url.pathname === '/oversized') return new Response(' '.repeat(262145) + JSON.stringify(data))
         if (data.challenge && url.pathname !== '/reject')
@@ -67,8 +92,10 @@ export async function boot() {
     }),
   )
   const db = await mf.getD1Database('DB')
-  for (const sql of readFileSync('worker/migrations/0001_bus.sql', 'utf8').split(';')) {
-    if (sql.trim()) await db.prepare(sql.trim()).run()
+  for (const migration of readdirSync('worker/migrations').sort()) {
+    for (const sql of readFileSync('worker/migrations/' + migration, 'utf8').split(';')) {
+      if (sql.trim()) await db.prepare(sql.trim()).run()
+    }
   }
   const request = (path, token, body, extra = {}) =>
     mf.dispatchFetch(origin + path, {

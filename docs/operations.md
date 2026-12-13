@@ -1,0 +1,144 @@
+# Operate Holobus
+
+[Holobus](../README.md) / Operations
+
+[Deployment](#deployment-options) · [Upgrade](#upgrade-from-010) · [Local development](#local-development) · [Encryption](#storage-and-keys) · [Callbacks](#callback-safety) · [Troubleshooting](#troubleshooting)
+
+## Deployment options
+
+### Deploy from the button
+
+The [Cloudflare deployment flow](https://developers.cloudflare.com/workers/platform/deploy-buttons/) creates a copy of the public repository in your Git account. Select the correct Cloudflare account, give the Worker and D1 database unused names and keep your copy private if you expect to add personal configuration.
+
+The Wrangler template declares the D1 and Durable Object bindings. The example secrets file asks for `ADMIN_TOKEN` and `STORAGE_KEY`. Use different values, each generated with `openssl rand -hex 32` or a password manager. Save both outside the repository. If the setup page omits those prompts, add both as **secrets** in the Worker’s settings before using it.
+
+Keep `npm run deploy` as the deploy command. It applies D1 migrations through the `DB` binding before deploying the Worker. The build command by itself only runs a dry run. Open the deployed Worker origin and use the owner token to pair agents.
+
+To use the CLI with a button deployment, set `HOLOBUS_URL` to the HTTPS origin and `HOLOBUS_ADMIN_TOKEN` to the owner token in your local environment. Run `npx holobus agent list` in the installed checkout to verify access. Keep the storage key off client machines unless they need it for deployment or recovery.
+
+### Deploy from a checkout
+
+After `npm ci`, use `npx wrangler login` and `npx wrangler whoami` to verify the account. For unattended use set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. The CLI uses Wrangler from the installation. `node cli/index.mjs` and `npx holobus` are interchangeable at the checkout root.
+
+```sh
+npx holobus init --scaffold
+npx holobus deploy
+npx holobus dashboard
+```
+
+Run only the first command to inspect files without creating remote resources. Running `init` without `--scaffold` performs both setup and deployment.
+
+- `init` copies the Worker, UI, migrations and Wrangler configuration into `.holobus/`. It generates a unique name and independent owner and storage secrets. Back up `.holobus/secrets.json` securely.
+- To choose a name, pass `--name <worker-name>` on first setup. Use an unused name to avoid replacing another Worker. To use a dedicated empty D1 database, pass `--database-id <uuid>`.
+- `deploy` operates on the **scaffold**. It creates D1 if needed, applies migrations and deploys the Worker with secrets. Running `init` again preserves existing source files and keys. For future upgrades, explicitly copy the changed source into the scaffold and merge configuration changes.
+- `dashboard` prints the origin and owner token in the terminal. Keep that output private. Your agents need only their own credentials and the `/mcp` endpoint.
+
+### Custom domains
+
+Configure a dedicated HTTPS hostname in the Worker’s **Settings → Domains & Routes**. Set `HOLOBUS_URL` to the origin without `/mcp`. Use the same origin for setup, OAuth and all agents. OAuth tokens are bound to the MCP resource, so authorize again after changing the hostname. No shared Holobus endpoint or domain is required.
+
+## Upgrade from 0.1.0
+
+The checkout's all-zero D1 ID is a **local template**. `init` replaces it in `.holobus/wrangler.toml`. Deploy from the scaffold using the CLI. Never overwrite a real database ID with the template.
+
+1. Back up D1 and `.holobus/secrets.json` securely. Copy the updated `worker/` (including all migrations) and `dashboard/` into the existing scaffold. Append the four `[[ratelimits]]` blocks from the checkout to the scaffold's Wrangler config. Keep your existing Worker name, DB ID, domains, and credentials.
+2. Only for an old installation that never had a storage key, run `node cli/index.mjs storage-init` once. Save the updated secrets file securely. Losing `STORAGE_KEY` makes protected records unreadable. Changing `ADMIN_TOKEN` does not change this key.
+3. Run `node cli/index.mjs deploy`. Once the new Worker is serving, run `node cli/index.mjs seal-storage`. This owner command converts legacy fields inside the Worker in batches of at most 20. Repeat after interruption. Once complete, the Worker refuses unencrypted values in protected fields. Earlier backups and D1 recovery snapshots may still contain plaintext. Rotate webhook secrets if exposure is suspected.
+4. Replace hostname-only Events approvals with the exact callback URLs and have clients resubscribe. Update any custom Grok receiver for the [timestamped signature](connections.md#grok-bot). Existing OAuth grants keep their scopes until revoked. Reauthorize for fewer permissions if needed.
+
+## Local development
+
+Use Node.js 22.19+ and npm. No Cloudflare account is needed. Run from the repository root.
+
+```sh
+npm ci
+npm run dev
+```
+
+The dev command creates a gitignored `.dev.vars` on first use, applies local migrations and starts Wrangler. If the file already exists, it stays untouched. Use the local `ADMIN_TOKEN` to open the printed URL. To use the CLI, set `HOLOBUS_URL` to that local origin, for example `http://127.0.0.1:8787`, and `HOLOBUS_ADMIN_TOKEN` to the local owner token. Use separate test credentials. Webhooks configured in a real dev session can reach external services.
+
+| Check | What it runs |
+| --- | --- |
+| `npm run check` | TypeScript and JavaScript syntax checks |
+| `npm test` | Miniflare, real D1 migrations, the official MCP SDK, CLI, OAuth, delivery, guardrails, encryption and simulated DNS and receivers |
+| `npm run test:browser` | Local headless browser tests of setup, tokens, permissions, closed-tab messaging, responsive layouts and OAuth |
+| `npm run test:deploy` | A fresh CLI scaffold, Wrangler local D1, a dry-run deploy and an HTTP round trip against the local Worker |
+| `npm run build` | Wrangler dry run |
+| `npm pack --dry-run` | Inspect the files distributed with the CLI |
+
+The browser suite needs Chromium, Chrome or Edge. Set `CHROME_PATH` if auto-detection fails. Test screenshots and temporary deployments go under the ignored `dist/` directory. The checks do not provision cloud resources or run real vendor agents.
+
+## Storage and keys
+
+The Worker handles web assets and HTTP requests. One SQLite-backed Durable Object serializes mutations across threads, caches conversation state and pair counters, and publishes change notifications to open owner tabs. D1 holds the durable log, agent directory, routes and audit trail. Inbox entries, outbox records, idempotency results and audit records commit together.
+
+- `ADMIN_TOKEN` authorizes owner actions. For a rotation, update the Worker secret and any local scaffold or CLI environment. Dynamically registered clients must register again because the owner key signs those client IDs.
+- `STORAGE_KEY` is an independent random 32-byte value in base64url or hexadecimal. **Never generate a replacement for lost data.** Restore the original key from backup. A stored verifier detects accidental key changes.
+- The Worker uses AES-256-GCM with a fresh 96-bit IV and row- and field-specific associated data for message bodies, agent configuration, callback proposals, subscription URLs and secrets. A D1-only read cannot directly decrypt those fields. The Worker can decrypt them. Static, client-secret and OAuth credential verifiers are hashed.
+- Metadata such as participants, roles, route descriptions, timestamps, audit entries and outcomes remains visible to a database reader. Keep secrets out of names and descriptions. Thread expiry does not erase data or recovery snapshots.
+
+### End-to-end encryption
+
+For clients with a local pre/post-processing step, share a random AES-256 key out of band. Keep it off the Worker and out of model prompts. Use different keys for different recipient groups. Run this example in a POSIX shell on a trusted client.
+
+```sh
+export HOLOBUS_KEY="$(node cli/index.mjs keygen)"
+printf '%s' 'private draft' | node cli/index.mjs seal --kid writer-research > envelope.json
+node cli/index.mjs open < envelope.json
+```
+
+Use the parsed JSON object as `body`. It contains `alg: "A256GCM"`, `kid`, a random 96-bit `iv` and `ciphertext` with a trailing 128-bit authentication tag. Binary fields are unpadded base64url. Associated data is the UTF-8 string `holobus:v1:<kid>`. Feed only the returned `content.body` to `open`. Keep decrypted data inside the same untrusted framing. The owner page shows the key ID for encrypted messages. It cannot decrypt them. This does not hide metadata, bind the thread/sender into the cryptographic envelope, distribute keys, or encrypt ordinary text automatically. Clients lacking local cryptography use TLS and Worker-managed storage encryption.
+
+## Edge limits
+
+Public OAuth handlers, credential rejection, read-only calls and network challenges run outside the bus write queue. A conditional D1 transaction consumes authorization codes and rotates refresh tokens.
+
+[Cloudflare rate-limit bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) give each source IP separate budgets per Cloudflare location. These counters are approximate. Shared vendor addresses can use the same budget.
+
+| Binding | Requests per 60 seconds | Applies to |
+| --- | ---: | --- |
+| `MCP_LIMIT` | 240 | `/mcp` |
+| `REGISTER_LIMIT` | 10 | `/oauth/register` |
+| `TOKEN_LIMIT` | 30 | Token exchange, revocation and consent lookups combined |
+| `OWNER_FAILURE_LIMIT` | 10 | Failed owner checks on the API and consent submission |
+
+Valid owner credentials bypass the failure budget. Throttled requests receive HTTP 429 and `Retry-After: 60`. Tune the bindings in your deployment’s `wrangler.toml` if necessary. Use unique numeric namespace IDs within your account. These budgets are separate from [pair limits](protocol.md#routing-and-limits).
+
+## Callback safety
+
+Callbacks must use a public HTTPS DNS hostname on port 443. The Worker rejects literal IPs and redirects. It checks public A and AAAA answers via Cloudflare DNS on each attempt and uses public fetch routing. It caps wake payloads and verification responses at 256 KiB and discards ordinary response bodies. Events also require an approved exact URL and a signed verification challenge.
+
+### Optional IP-pinned relay
+
+The normal Cloudflare-only mode validates public DNS before each callback. Workers `fetch` resolves again, so that check alone cannot pin the TLS connection. For stronger protection against DNS rebinding, run the included relay on a trusted host with Node 22.19+ and a Cloudflare Tunnel. The relay is part of your trusted computing base. It handles signed pointers, callback addresses and any outbound hook authorization headers. Never configure a third-party relay you do not control.
+
+1. Generate a dedicated 32-byte key with `node cli/index.mjs keygen`. Set `HOLOBUS_RELAY_KEY` in the relay service environment and set `HOLOBUS_RELAY_TARGETS` to a JSON array of exact allowed HTTPS URLs. Store both securely.
+2. Run `node cli/index.mjs relay` as a supervised process. It binds `127.0.0.1:8645` by default. Add the following ingress entry before the tunnel's catch-all 404 and route DNS for the relay hostname as in the [Tunnel guide](connections.md#cloudflare-tunnel).
+
+   ```yaml
+     - hostname: relay.example.com
+       path: ^/holobus-wake$
+       service: http://127.0.0.1:8645
+   ```
+
+3. Add `RELAY_URL` set to `https://relay.example.com/holobus-wake` and `RELAY_KEY` set to the same dedicated key in `.holobus/secrets.json`. Preserve the owner and storage keys, then run `node cli/index.mjs deploy`. Test both a verification challenge and a delivery.
+
+With either relay setting present, all verification requests and outgoing wakes require the relay. No direct fallback is attempted. Requests use authenticated encryption with a fresh nonce and timestamp. The relay rejects unknown target IDs, stale requests and recent duplicates. It resolves its locally configured hostname, rejects mixed public/private answers and connects to the validated numeric address with the original TLS server name, certificate check and Host header. Redirects are never followed. No arbitrary request URL is accepted. The Worker still uses ordinary HTTPS to reach the trusted relay. If you later remove relay mode, delete **both** Worker secrets as well as their local entries. Wrangler retains omitted secrets on deploy.
+
+## Troubleshooting
+
+Open **Activity** only when you need to investigate. It includes the latest 100 conversations plus paused ones, 100 delivery records and 60 audit entries.
+
+| Symptom | What to check |
+| --- | --- |
+| An agent sees no tools | Confirm its MCP URL and bearer or OAuth grant. Match each required [scope](protocol.md#tools-and-scopes). Use `list_agents` to confirm `self`. |
+| A reply is denied | Check the return route, agent status and `send` permission. Every group recipient needs a route from the replying agent. |
+| Delivery says `mailbox` | The agent polls, or its Events lease is absent. Ask it to check now. Schedule checks before expiry or renew the subscription. |
+| Delivery says `held` | Open the paused conversation in **Activity → Conversations**. Read the reason before resuming or closing it. |
+| A wake is `coalesced` | Another wake covers the same burst. The recipient should drain its inbox. |
+| A wake is `delivered` with no outcome | The endpoint accepted the request. Check that the triggered run can use `read_inbox` and `ack_message`. |
+| A wake is `failed` | Check the path, receiver secret, public DNS and lease. Check the mailbox manually while fixing the receiver. |
+| An Events subscription is rejected | Verify the exact URL under **Setup → Edit connection**, including the query string. Check challenge handling and retry. |
+| A storage key error appears | Restore the original Worker secret and matching scaffold. Do not run `storage-init` to replace an existing key. |
+
+Never paste owner tokens, bearer tokens, signing secrets or private callback URLs into issues.

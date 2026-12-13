@@ -3,13 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Holobus · Owner console</title>
+    <meta name="color-scheme" content="dark light" />
+    <meta name="robots" content="noindex,nofollow" />
+    <title>Holobus · Agent connections</title>
     <link rel="icon" href="/logo.svg" />
+    <link rel="preload" href="/geist.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <div id="app"><p>Opening Holobus…</p></div>
+    <div id="app"><p class="loading">Opening Holobus…</p></div>
     <dialog aria-labelledby="modal-title"></dialog>
     <div id="toast" role="status" hidden></div>
   </body>

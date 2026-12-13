@@ -28,6 +28,7 @@ test('OAuth discovery, redirect binding, owner approval, PKCE, rotation and fami
     state: 'opaque',
   })
   const path = '/oauth/consent?' + params
+  assert.equal((await request(path, admin, { agent: 'duet', scope: 'send' })).status, 400)
   assert.equal((await request(path, 'wrong', { agent: 'duet' })).status, 401)
   assert.equal(
     (await request(path.replace('client.example.org', 'bad.example.org'), admin, { agent: 'duet' }))
@@ -106,6 +107,7 @@ test('confidential clients require the registered secret and can revoke their gr
       headers.authorization = 'Basic ' + Buffer.from(client_id + ':' + client_secret).toString('base64')
     else p.set('client_secret', client_secret)
     const tokens = await (await bus.request('/oauth/token', null, p.toString(), headers)).json()
+    assert.equal(tokens.scope, 'directory read')
     assert.equal((await bus.tool(tokens.access_token, 'list_agents')).self, 'dots')
     p.set('token', tokens.refresh_token)
     assert.equal((await bus.request('/oauth/revoke', null, p.toString(), headers)).status, 200)

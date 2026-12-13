@@ -13,6 +13,7 @@ run_worker_first = true
 [[d1_databases]]
 binding = "DB"
 database_name = "holobus"
+# Local template only. holobus init writes the real UUID into the private scaffold.
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "./worker/migrations"
 
@@ -23,3 +24,23 @@ class_name = "Bus"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Bus"]
+
+[[ratelimits]]
+name = "MCP_LIMIT"
+namespace_id = "47101"
+simple = { limit = 240, period = 60 }
+
+[[ratelimits]]
+name = "REGISTER_LIMIT"
+namespace_id = "47102"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "TOKEN_LIMIT"
+namespace_id = "47103"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "OWNER_FAILURE_LIMIT"
+namespace_id = "47104"
+simple = { limit = 10, period = 60 }

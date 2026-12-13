@@ -1,20 +1,26 @@
 import { authenticate, resourcePath } from './auth.ts'
-import { bearer, check, Fault, json, object, parse, str, type Agent, type Row } from './core.ts'
-import { catalog, instructions, Router } from './tools.ts'
+import {
+  bearer,
+  check,
+  Fault,
+  json,
+  object,
+  parse,
+  str,
+  type Agent,
+  type Row,
+  type Write,
+} from './core.ts'
+import { catalog, Router } from './tools.ts'
 import { events } from './wake.ts'
 
-const serverInfo = { name: 'holobus', version: '0.1.0' }
+const serverInfo = { name: 'holobus', version: '0.2.0' }
 const legacy = ['2025-11-25', '2025-06-18', '2025-03-26']
 const modern = '2026-07-28'
-export async function mcp(req: Request, router: Router, changed: () => void) {
+export async function mcp(req: Request, router: Router, changed: () => void, serialize: Write) {
   const db = router.db
   const who = await authenticate(db, req)
-  if (!who) {
-    const challenge = 'Bearer resource_metadata="' + new URL(req.url).origin + resourcePath + '/mcp"'
-    return json({ error: 'unauthorized' }, 401, {
-      'WWW-Authenticate': challenge + (bearer(req) ? ', error="invalid_token"' : ''),
-    })
-  }
+  if (!who) return unauthorized(req)
   if (req.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } })
   const version = req.headers.get('MCP-Protocol-Version')
   if (version && ![...legacy, modern].includes(version))
@@ -30,8 +36,14 @@ export async function mcp(req: Request, router: Router, changed: () => void) {
     const method = rpc.method,
       p = object(rpc.params === undefined ? {} : rpc.params)
     const agent = await db.one<Agent>('SELECT * FROM agents WHERE id=?', who.id)
+    const write: Write = (task) =>
+      serialize(async () => {
+        const live = await authenticate(db, req, false)
+        check(live?.id === who.id, 'Credential no longer active', 403, -32024)
+        return task()
+      })
     const supported = who.scopes.includes('events') && agent?.wake === 'events'
-    const chatgpt = supported && JSON.parse(agent!.config).profile === 'chatgpt'
+    const chatgpt = supported && (await db.config(agent!)).profile === 'chatgpt'
     const capabilities = {
       tools: { listChanged: false },
       ...(supported
@@ -56,14 +68,14 @@ export async function mcp(req: Request, router: Router, changed: () => void) {
         protocolVersion: legacy.includes(p.protocolVersion) ? p.protocolVersion : legacy[0],
         serverInfo,
         capabilities,
-        instructions,
+        instructions: await router.instructions(who, agent!),
       })
     if (method === 'server/discover')
       return result({
         resultType: 'complete',
         supportedVersions: [modern],
         capabilities,
-        instructions,
+        instructions: await router.instructions(who, agent!),
         ttlMs: 0,
         cacheScope: 'PRIVATE',
         _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo },
@@ -81,13 +93,16 @@ export async function mcp(req: Request, router: Router, changed: () => void) {
     if (method === 'tools/call') {
       const tool = str(p.name)
       try {
-        const data = await router.call(
-          who,
-          tool,
-          object(p.arguments === undefined ? {} : p.arguments),
-          req.headers.get('Idempotency-Key'),
-        )
-        if (tool !== 'list_agents' && tool !== 'read_inbox') changed()
+        const invoke = () =>
+          router.call(
+            who,
+            tool,
+            object(p.arguments === undefined ? {} : p.arguments),
+            req.headers.get('Idempotency-Key'),
+          )
+        const read = tool === 'list_agents' || tool === 'read_inbox'
+        const data = await (read ? invoke() : write(invoke))
+        if (!read) changed()
         return result({
           content: [{ type: 'text', text: JSON.stringify(data) }],
           structuredContent: data,
@@ -103,7 +118,7 @@ export async function mcp(req: Request, router: Router, changed: () => void) {
     }
     if (method.startsWith('events/')) {
       check(supported, 'Events unavailable', 403, -32024)
-      const data = await events(db, agent!, method, p)
+      const data = await events(db, agent!, method, p, write)
       if (method !== 'events/list') changed()
       return result(data)
     }
@@ -124,4 +139,10 @@ export async function mcp(req: Request, router: Router, changed: () => void) {
       code === -32020 ? 400 : e.status === 413 ? 413 : 200,
     )
   }
+}
+export function unauthorized(req: Request) {
+  const challenge = 'Bearer resource_metadata="' + new URL(req.url).origin + resourcePath + '/mcp"'
+  return json({ error: 'unauthorized' }, 401, {
+    'WWW-Authenticate': challenge + (bearer(req) ? ', error="invalid_token"' : ''),
+  })
 }

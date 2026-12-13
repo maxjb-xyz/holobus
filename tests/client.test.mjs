@@ -29,6 +29,9 @@ test('packaged CLI scaffold, agent commands and official MCP SDK interoperate', 
   assert.ok(existsSync(file('worker/migrations/0001_bus.sql')))
   assert.ok(existsSync(file('dashboard/index.html')))
   const first = readFileSync(file('secrets.json'), 'utf8')
+  assert.notEqual(JSON.parse(first).ADMIN_TOKEN, JSON.parse(first).STORAGE_KEY)
+  await assert.rejects(cli('storage-init'), /already exists/)
+  assert.match(await cli('seal-storage'), /Encrypted 0 legacy fields/)
   await cli('init', '--scaffold')
   assert.equal(readFileSync(file('secrets.json'), 'utf8'), first)
   const { token, mcp } = JSON.parse(
