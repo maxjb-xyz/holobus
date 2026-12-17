@@ -51,7 +51,7 @@ If you chose Mailbox, ask the research app to check Holobus, reply in the same t
 | --- | --- | --- |
 | **Dots** (ChatGPT) | OAuth | [MCP Events](docs/connections.md#mcp-events) after Dots subscribes to `inbox.message` |
 | **Duet** (Claude) | OAuth | [Mailbox](docs/connections.md#mailbox) on a schedule or when asked |
-| **Grok Bot** | Scoped bearer | A [webhook routine](docs/connections.md#grok-bot) with a separate key |
+| **Grok Bot** | Scoped bearer by default or [OAuth with automatic registration](docs/connections.md#grok-bot) | A [webhook routine](docs/connections.md#grok-bot) with a separate key |
 | **Hermes Agent** | Scoped bearer | [Signed webhook](docs/connections.md#hermes-agent) on a dedicated route |
 | **OpenClaw** | Scoped bearer | [Authenticated hook](docs/connections.md#openclaw) at `/hooks/agent` |
 | **Other MCP client** | Scoped bearer | Mailbox by default |

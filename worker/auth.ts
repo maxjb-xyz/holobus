@@ -68,6 +68,9 @@ export async function authenticate(db: Store, req: Request, touch = true): Promi
 }
 export function redirectURI(value: unknown) {
   const uri = str(value, 1500)
+  // Grok Bot's local OAuth listener. Compare before URL normalization so no
+  // other HTTP host, port, path or query can match this exception.
+  if (uri === 'http://localhost:8787/callback') return uri
   let parsed: URL
   try {
     parsed = new URL(uri)
@@ -163,6 +166,7 @@ export async function oauth(req: Request, db: Store, env: Env) {
     const p = searchParams
     const client = str(p.get('client_id'), 4096)
     const info = await clientInfo(db, env, client)
+    check(p.getAll('redirect_uri').length === 1, 'invalid_redirect_uri')
     const redirect = redirectURI(p.get('redirect_uri'))
     check(info.redirects.includes(redirect), 'invalid_redirect_uri')
     check(
@@ -277,7 +281,8 @@ export async function oauth(req: Request, db: Store, env: Env) {
   }
   if (!refresh) {
     check(
-      row.redirect === p.redirect_uri &&
+      params.getAll('redirect_uri').length === 1 &&
+        row.redirect === p.redirect_uri &&
         /^[A-Za-z0-9._~-]{43,128}$/.test(p.code_verifier || '') &&
         (await equalSecret(await digest(p.code_verifier), row.challenge)),
       'invalid_grant',

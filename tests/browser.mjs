@@ -385,8 +385,7 @@ try {
   await click('Add another agent')
   await add('Duet', 'research', 'Checking numerical claims')
   assert.equal(await done.locator('input[type=password]').count(), 0)
-  const oauthClient = async (id) => {
-    const redirect_uri = 'https://example.org/cb'
+  const oauthClient = async (id, redirect_uri = 'https://example.org/cb') => {
     const resource = origin + '/mcp'
     const registration = await fetch(origin + '/oauth/register', {
       method: 'POST',
@@ -406,6 +405,10 @@ try {
     })
     await page.goto(origin + '/oauth/authorize?' + params)
     await fill('agent', id)
+    if (redirect_uri.startsWith('http:')) {
+      await page.getByText(/return the code to a local app/).waitFor()
+      await shot('consent-local')
+    }
     for (const scope of ['send', 'ack'])
       await page.locator('#consent input[value=' + scope + ']').check()
     await fill('token', admin)
@@ -433,6 +436,16 @@ try {
       }),
     )
     return client
+  }
+  // Intercept the browser return so test codes never reach a real localhost service.
+  const loopback = 'http://localhost:8787/callback'
+  await page.route(loopback + '*', (route) => route.fulfill({ status: 200, body: 'OK' }))
+  const local = await oauthClient('grok', loopback)
+  try {
+    const result = await local.callTool({ name: 'list_agents', arguments: {} })
+    assert.equal(result.structuredContent.self, 'grok')
+  } finally {
+    await local.close()
   }
   const author = await oauthClient('author')
   const research = await oauthClient('research')

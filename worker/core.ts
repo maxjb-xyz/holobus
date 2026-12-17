@@ -27,7 +27,7 @@ export interface Principal {
   id: string
   scopes: string[]
 }
-export const version = '0.4.0'
+export const version = '0.4.1'
 export const scopes = ['directory', 'read', 'send', 'ack', 'channels', 'events']
 export const adapters = ['mailbox', 'events', 'grok', 'hermes', 'openclaw']
 export const encode = (s: string) => new TextEncoder().encode(s)

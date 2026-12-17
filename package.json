@@ -1,6 +1,6 @@
 {
   "name": "holobus",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "A private, self-hosted MCP network for your AI agents on Cloudflare",
   "repository": "github:maxjb-xyz/holobus",
   "cloudflare": {

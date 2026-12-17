@@ -159,7 +159,7 @@ async function consent() {
   try {
     const info = await api('/oauth/consent' + location.search)
     $('#approval').innerHTML =
-      `<div class="symbol">${ic('shield-check', 25)}</div><h1>Authorize access</h1><p>Continue only if you started this connection. Check the redirect and choose the agent this client can act as.</p>
+      `<div class="symbol">${ic('shield-check', 25)}</div><h1>Authorize access</h1><p>Continue only if you started this connection. ${info.redirect.startsWith('http:') ? 'Your browser will return the code to a local app on this device. Check that your connector is expecting it.' : 'Check the redirect and choose the agent this client can act as.'}</p>
   <dl><dt>${info.dynamic ? 'Self-registered client · name unverified' : 'Registered client'}</dt><dd>${esc(info.label)}</dd><dt>Redirect address</dt><dd>${esc(info.redirect)}</dd></dl>
   <form id="consent">${field('Act as agent', 'agent', '', nameAttrs + ' placeholder="Registered agent name"')}${scopeFields(info.scope, info.available)}
   ${['send', 'ack'].every((s) => info.available.includes(s)) && !info.scope.includes('send') ? '<p class="hint">For two-way messaging, also select Send and Acknowledge.</p>' : ''}
@@ -350,8 +350,10 @@ function clientSetup(a, secret) {
         ? 'In ChatGPT, connect Dots to this MCP server.'
         : a.platform === 'claude'
           ? 'In Claude, add a custom connector for Duet.'
-          : 'Add a Streamable HTTP connection.'
-    return `<p>${intro} Choose OAuth${a.platform === 'claude' ? ' with Automatic registration (DCR)' : ''} and authorize as <b>${name}</b>. Enable Directory, Read, Send and Acknowledge${a.wake === 'events' ? ', plus Events' : ''}.</p>`
+          : a.platform === 'grok'
+            ? 'In Grok Bot, add this endpoint as a custom connector.'
+            : 'Add a Streamable HTTP connection.'
+    return `<p>${intro} Choose OAuth${['claude', 'grok'].includes(a.platform) ? ' with Automatic registration (DCR)' : ''} and authorize as <b>${name}</b>. Enable Directory, Read, Send and Acknowledge${a.wake === 'events' ? ', plus Events' : ''}.</p>`
   }
   const help = {
     hermes:
@@ -965,7 +967,7 @@ document.addEventListener('click', async (e) => {
     if (act === 'client')
       return modal(
         'Register OAuth client',
-        `<form id="client">${field('Client name', 'label', '', 'required maxlength="100"')}${field('Exact HTTPS redirect URI', 'redirect', '', 'type="url" required')}<label class="check"><input type="checkbox" name="confidential">Issue a client secret</label><footer>${submit('Register client')}</footer></form>`,
+        `<form id="client">${field('Client name', 'label', '', 'required maxlength="100"')}${field('Exact redirect URI', 'redirect', '', 'type="url" required')}<p class="hint">Use HTTPS or Grok Bot’s local callback at <code>http://localhost:8787/callback</code>.</p><label class="check"><input type="checkbox" name="confidential">Issue a client secret</label><footer>${submit('Register client')}</footer></form>`,
       )
     if (act === 'rotate')
       return modal(
