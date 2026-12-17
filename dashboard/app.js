@@ -30,8 +30,6 @@ const app = $('#app'),
   dialog = $('dialog')
 const agents = () => state.agents
 const find = (id) => agents().find((a) => a.id === id)
-const routes = (id) => state.routes.filter((r) => r.src === id).map((r) => r.dst)
-const rule = (src, dst) => state.routes.find((r) => r.src === src && r.dst === dst)
 const paused = () => state.threads.filter((t) => t.needs_human)
 const enabled = () => agents().filter((a) => a.enabled)
 const provider = (a) => platforms[a.platform].name
@@ -127,7 +125,10 @@ function header(unlocked = false) {
  </div></header>`
 }
 function enter(next) {
-  if (screen !== next) window.scrollTo(0, 0)
+  if (screen !== next) {
+    window.scrollTo(0, 0)
+    $('#toast').hidden = true
+  }
   screen = next
 }
 function login() {
@@ -145,8 +146,8 @@ function login() {
     header() +
     `<main class="landing">
  ${network()}
- <div class="intro"><h1>Connect your agents</h1>
- <p>One private channel between the AI tools you use.</p></div>
+ <div class="intro"><h1>Your private agent network</h1>
+ <p>One MCP endpoint for all your agents.</p></div>
  <form id="login" class="login">${ownerField()}${error}${submit('Open Holobus', 'arrow-right')}</form>
  <small class="privacy">${ic('lock-keyhole', 14)}Your token stays in this tab’s memory.</small>
  </main>`
@@ -171,11 +172,11 @@ async function consent() {
 }
 function guide() {
   modal(
-    'Connect your agents',
+    'Set up your network',
     `<div class="steps">
- <div>${ic('link-2')}<div><h3>Create a pair</h3><p>Choose the two agents that can talk. Give each a name and describe what to ask it for. Each can message the other and reply.</p></div></div>
+ <div>${ic('plus')}<div><h3>Add an agent</h3><p>Choose its app and describe what it can help with. Each new agent can exchange messages with all current and future agents. Use Contacts to make exceptions.</p></div></div>
  <div>${ic('key-round')}<div><h3>Add Holobus to each app</h3><p>Choose Streamable HTTP for the MCP connection. Sign in with OAuth or use the agent’s own token. Holobus sends your agent’s instructions automatically. You can also copy them from Setup.</p></div></div>
- <div>${ic('send')}<div><h3>Give one agent a task</h3><p>Ask it to use Holobus to get help from its peer. A mailbox agent needs an inbox check in its app. Configure a schedule there, or choose a supported wake method.</p></div></div></div>
+ <div>${ic('send')}<div><h3>Give one agent a task</h3><p>Ask it to use Holobus to find the right specialist. A mailbox agent needs an inbox check in its app. Configure a schedule there, or choose a supported wake method.</p></div></div></div>
  ${note('info', 'Once set up, the agents can exchange messages with this tab closed.')}
  ${!token ? small('key-round', 'Find your owner token', 'locate') : ''}`,
   )
@@ -227,86 +228,102 @@ async function listen(signal) {
   }
 }
 
-// Pairing uses a draft. Nothing is registered until both identities are confirmed.
-function fresh(platform, other) {
+function suggestedName(platform) {
   const base = platform === 'mcp' ? 'agent' : platform
   let id = base,
-    i = 2
-  while (find(id) || other === id) id = base + '-' + i++
-  return { id, platform, ask_when: '', wake: 'mailbox', auth: platforms[platform].auth, config: {} }
+    number = 2
+  while (find(id)) id = base + '-' + number++
+  return id
 }
 function begin() {
-  const existing = enabled()[0]
-  const first = existing ? { ...existing, existing: true } : fresh('chatgpt')
-  const second = fresh(first.platform === 'claude' ? 'chatgpt' : 'claude', first.id)
-  draft = [first, second]
-  drawPair()
-}
-function pairSlot(a, i) {
-  const label = i ? 'Second agent' : 'First agent'
-  const mode = a.auth === 'oauth' ? 'OAuth' : 'Bearer token'
-  return `<section class="pair-slot panel">
-  ${btn(logo(a.platform, 'big') + `<span class="identity"><small>${label}</small><strong>${esc(a.existing ? a.id : provider(a))}</strong></span>` + `<span class="change">Change ${ic('chevron-down', 14)}</span>`, 'choose', i, 'choose', `aria-label="Choose ${label.toLowerCase()}, ${esc(a.existing ? a.id : provider(a))}"`)}
-  ${
-    a.existing
-      ? `<div class="existing"><strong>Already registered</strong><p>${esc(a.ask_when || a.role || 'Keeps its credentials and can still message its other peers.')}</p></div>
-   <div class="footnote">${ic('check', 16)}${wakes[a.wake]} · Existing agent</div>`
-      : `${field('Agent name', 'id' + i, a.id, nameAttrs)}
-   ${field('Ask<span class="long"> this agent</span> about <span>Optional</span>', 'ask' + i, a.ask_when, `maxlength="600" placeholder="${platforms[a.platform].example}"`)}
-   ${btn(ic('sliders-horizontal', 16) + `<span>${mode} · ${wakes[a.wake]}</span>` + ic('chevron-right', 15), 'options', i, 'options', `aria-label="Connection options for ${label.toLowerCase()}"`)}`
-  }
- </section>`
-}
-function drawPair() {
-  enter('pair')
+  dismiss()
+  enter('join')
+  draft = { contacts: { default: 'both', rules: [] } }
+  const existing = agents().length
   app.innerHTML =
     header(true) +
-    `<main class="pair page">
- <div class="intro"><h1>Pair two agents</h1><p>Choose two apps and tell each agent when to ask the other for help.</p></div>
- <form id="pair">
-  <div class="pair-grid">${pairSlot(draft[0], 0)}
-  <div class="bridge" aria-hidden="true"><span>${ic('arrow-left-right', 21)}</span></div>
-  ${pairSlot(draft[1], 1)}</div>
-  ${error}
-  <div class="pair-actions">${submit('Create connection', 'link-2')}
-  <p>Both agents can send and reply.${draft.some((a) => a.existing) ? ' Existing permissions stay in place.' : ''}</p>
-  ${agents().length ? btn('Back to agents', 'home', '', 'plain') : btn('Set up a single agent', 'add', '', 'plain')}</div>
- </form></main>`
+    `<main class="page join">
+    <div class="intro"><h1>${existing ? 'Add an agent' : 'Add your first agent'}</h1>
+    <p>${existing ? 'Choose an app to join your private network.' : 'Agents can message one another as soon as they join.'}</p></div>
+    <form id="join" class="panel">
+      <fieldset><legend>App</legend><div class="apps">
+        ${Object.entries(platforms)
+          .map(([key, platform]) =>
+            btn(
+              logo(key) + '<span>' + esc(platform.short || platform.name) + '</span>',
+              'app',
+              key,
+              'app-choice',
+              'aria-label="' + esc(platform.name) + '" aria-pressed="false"',
+            ),
+          )
+          .join('')}
+      </div></fieldset>
+      <div class="identity-fields">
+      ${field('Agent name', 'id', '', nameAttrs)}
+      ${field('Ask this agent about <span>Optional</span>', 'ask_when', '', 'maxlength="600"')}
+      </div>
+      <div class="join-settings">
+        ${btn(ic('route') + '<span>Contacts</span><small id="access-summary"></small>' + ic('chevron-right', 16), 'contacts', '', 'setting', 'aria-label="Contacts"')}
+        ${btn(ic('sliders-horizontal') + '<span>Connection</span><small id="connection-summary"></small>' + ic('chevron-right', 16), 'options', '', 'setting', 'aria-label="Connection settings"')}
+      </div>
+      ${error}
+      ${submit('Add agent', 'arrow-right')}
+    </form>
+    ${existing ? btn(ic('arrow-left', 16) + 'Back to network', 'home', '', 'plain back') : ''}
+  </main>`
+  chooseApp(Object.keys(platforms).find((k) => !agents().some((a) => a.platform === k)) || 'mcp')
 }
-function choose(i) {
-  const existing = enabled().filter((a) => !draft[1 - i].existing || draft[1 - i].id !== a.id)
-  const current = draft[i]
-  function choice(platform, title, key, selected) {
-    return btn(
-      logo(platform) + '<span>' + esc(title) + '</span>' + (selected ? ic('check') : ''),
-      'pick',
-      key,
-      'pick ' + (selected ? 'chosen' : ''),
+function chooseApp(platform) {
+  if (platform === draft.platform) return
+  const { id, ask_when } = $('#join').elements
+  const suggested = suggestedName(platform)
+  if (!id.value || id.value === draft.suggested) id.value = suggested
+  ask_when.placeholder = platforms[platform].example
+  Object.assign(draft, {
+    platform,
+    suggested,
+    auth: platforms[platform].auth,
+    wake: 'mailbox',
+    config: {},
+    scopes: defaultScope,
+  })
+  for (const button of document.querySelectorAll('.app-choice'))
+    button.setAttribute('aria-pressed', button.dataset.id === platform)
+  updateSummary()
+}
+function updateSummary() {
+  $('#connection-summary').textContent =
+    (draft.auth === 'oauth' ? 'OAuth' : 'Bearer token') + ' · ' + wakes[draft.wake]
+  $('#access-summary').textContent = unrestricted(draft.contacts)
+    ? enabled().some((a) => a.contacts.default === 'none')
+      ? 'All agents that allow it'
+      : 'All current and future agents'
+    : accessLabel(draft.contacts)
+}
+function unrestricted(contacts) {
+  return contacts.default === 'both' && contacts.rules.every((r) => r.access === 'both')
+}
+function accessLabel(contacts) {
+  if (unrestricted(contacts)) return 'Everyone'
+  if (contacts.default === 'both') return 'Custom'
+  const n = contacts.rules.filter((r) => r.access !== 'none').length
+  return n ? n + ' selected' : 'No contacts'
+}
+
+// Show the effect of restrictions set on another node too.
+function contactLabel(a) {
+  if (!a.enabled) return 'Disabled'
+  if (
+    unrestricted(a.contacts) &&
+    enabled().some(
+      (peer) =>
+        peer.id !== a.id &&
+        (peer.contacts.rules.find((r) => r.id === a.id)?.access ?? peer.contacts.default) !== 'both',
     )
-  }
-  modal(
-    i ? 'Choose second agent' : 'Choose first agent',
-    `
- ${existing.length ? `<div><h3>Existing agents</h3><div class="picker">${existing.map((a) => choice(a.platform, a.id, 'use-' + a.id, current.existing && a.id === current.id)).join('')}</div></div>` : ''}
- <div><h3>New agent</h3><div class="picker">${Object.keys(platforms)
-   .map((k) => choice(k, platforms[k].name, k, !current.existing && current.platform === k))
-   .join('')}</div></div>`,
-    'choose',
-    i,
   )
-}
-function pick(value) {
-  const i = Number(panelId),
-    prev = draft[i]
-  if (value.startsWith('use-')) draft[i] = { ...find(value.slice(4)), existing: true }
-  else if (prev.existing || value !== prev.platform) draft[i] = fresh(value, draft[1 - i].id)
-  if (draft[i].existing && draft[1 - i].id === draft[i].id && !draft[1 - i].existing) {
-    const b = draft[1 - i]
-    b.id = fresh(b.platform, draft[i].id).id
-  }
-  dismiss()
-  drawPair()
-  $('#pair .pair-slot:nth-of-type(' + (i + 1) + ') button')?.focus()
+    return 'Limited'
+  return accessLabel(a.contacts)
 }
 
 function clientSetup(a, secret) {
@@ -329,7 +346,7 @@ function clientSetup(a, secret) {
   }
   return `<p>${help[a.platform] || 'Add the endpoint over Streamable HTTP and use this agent’s bearer token.'}</p>${secret ? reveal('Bearer token', secret, true) : ''}`
 }
-function setupBlock(a, secret, paired = false) {
+function setupBlock(a, secret) {
   const auth = a.scopes ? 'Bearer token' : 'OAuth'
   const shortcut =
     a.platform === 'hermes'
@@ -350,15 +367,14 @@ function setupBlock(a, secret, paired = false) {
       : a.wake === 'events'
         ? 'Ask the app to monitor inbox.message. Approve its exact callback in connection settings.'
         : 'Allow the receiving run to call read_inbox.'
-  const tag = paired ? 'h2' : 'h3'
   return `<div class="setup-block" data-agent="${esc(a.id)}">
-  <div class="title">${logo(a.platform)}<div><${tag}>${esc(a.id)}</${tag}><small>${esc(provider(a))} · ${auth}</small></div></div>
+  <div class="title">${logo(a.platform)}<div><h3>${esc(a.id)}</h3><small>${esc(provider(a))} · ${auth}</small></div></div>
   ${clientSetup(a, secret)}
   ${a.scopes && shortcut ? `<div>${shortcut}</div>` : ''}
   <p class="hint">${wakeHint}</p>
-  ${a.wake === 'events' && paired ? '<div>' + small('settings-2', 'Callback settings', 'edit', a.id) + '</div>' : ''}
-  <details><summary>Agent instructions</summary><p class="hint">Holobus sends these automatically. If the app ignores them, copy them into its instructions.</p><pre>${esc(a.brief)}</pre>
-   ${small('copy', 'Copy instructions', 'brief', a.id)}</details>
+  ${a.wake === 'events' && screen === 'finish' ? '<div>' + small('settings-2', 'Callback settings', 'edit', a.id) + '</div>' : ''}
+  <details class="instructions"><summary>Agent instructions</summary><p class="hint">Holobus sends these automatically. If the app ignores them, copy them into its instructions.</p><pre aria-live="polite"></pre>
+   ${btn(ic('copy', 16) + 'Copy instructions', 'brief', a.id, 'small', 'disabled')}</details>
  </div>`
 }
 
@@ -369,17 +385,16 @@ async function updateAfterCreation(result) {
     return !!token
   } catch (err) {
     if (!token) return false
-    const issued = (result.agents || [result]).filter((a) => a.token)
-    if (!issued.length) throw err
+    if (!result.token) throw err
     modal(
       'Save your new credentials',
       note(
         'triangle-alert',
-        'The connection was saved, but the list could not refresh. Copy your credentials before reloading this page.',
+        'The agent was saved, but the list could not refresh. Copy your credentials before reloading this page.',
         'warn',
       ) +
         reveal('MCP endpoint', endpoint) +
-        issued.map((a) => reveal(a.id + ' bearer token', a.token, true)).join(''),
+        reveal(result.id + ' bearer token', result.token, true),
     )
     return false
   }
@@ -387,123 +402,95 @@ async function updateAfterCreation(result) {
 function finish(result) {
   enter('finish')
   draft = null
-  const any = result.agents.some((a) => a.token)
+  const agent = find(result.id)
   app.innerHTML =
     header(true) +
-    `<main class="finish page">
- <div class="intro"><div class="symbol success">${ic('check', 26)}</div><h1>Finish connecting</h1>
- <p>Connect each app to this endpoint. Holobus sends instructions automatically.</p></div>
-  <div class="panel endpoint">${reveal('MCP endpoint', endpoint)}</div>
- ${any ? note('key-round', 'Save the new bearer tokens now. They are shown only once.', 'warn') : ''}
- <div class="setup-pair">${result.agents.map((x) => `<section class="panel">${setupBlock(find(x.id), x.token, true)}</section>`).join('')}</div>
- <div class="pair-actions">${btn('Done' + ic('check'), 'home', '', 'primary')}</div></main>`
+    `<main class="page finish">
+    <div class="intro"><div class="symbol success">${ic('check', 26)}</div>
+    <h1>Connect ${esc(provider(agent))}</h1><p>${esc(agent.id)} is registered. Finish setup in the app.</p></div>
+    <section class="panel setup-card">
+      ${result.token ? note('key-round', 'Save the bearer token now. It is shown only once.', 'warn') : ''}
+      ${reveal('MCP endpoint', endpoint)}
+      ${setupBlock(agent, result.token)}
+    </section>
+    <footer>${btn(ic('plus', 16) + 'Add another agent', 'begin') + btn('Done' + ic('check', 16), 'home', '', 'primary')}</footer>
+  </main>`
 }
 function home() {
   dismiss()
   draft = null
-  enter('home')
   if (!agents().length) return begin()
+  enter('home')
   app.innerHTML =
     header(true) +
-    `<main class="home page"><div class="page-head"><div><h1>Connections</h1><p>Your agents use Holobus even when this tab is closed.</p></div>${btn(ic('plus') + 'New connection', 'begin', '', 'primary')}</div>
+    `<main class="home page"><div class="page-head"><div><h1>Your network</h1><p>Agents can keep talking with this tab closed.</p></div>${btn(ic('plus') + 'Add agent', 'begin', '', 'primary')}</div>
  <div class="panel endpoint">${reveal('MCP endpoint', endpoint)}</div><div id="directory"></div>
- <div class="home-foot">${small('plus', 'Add one agent', 'add', '', 'plain')}${small('circle-help', 'Setup guide', 'guide', '', 'plain')}</div></main>`
+ <div class="home-foot">${small('circle-help', 'Setup guide', 'guide', '', 'plain')}</div></main>`
   fillHome()
 }
 function fillHome() {
   const list = $('#directory')
   const focus = list.contains(document.activeElement) ? document.activeElement : null
   const waiting = paused().length
-  const hint = !online
-    ? note('wifi-off', 'Reconnecting to Holobus…')
-    : !state.routes.length
-      ? note('link-2', 'Choose New connection to let your first two agents talk.')
-      : ''
+  const hint = online ? '' : note('wifi-off', 'Reconnecting to Holobus…')
   list.innerHTML = `${hint}
  ${waiting ? `<div class="attention">${ic('circle-pause')}${waiting} paused conversation${waiting === 1 ? '' : 's'}${btn('View' + ic('chevron-right', 14), 'activity', 'threads', 'plain small')}</div>` : ''}
  <section class="panel directory"><div class="directory-head"><h2>Agents</h2><span class="count">${agents().length}</span></div>
  ${agents()
-   .map((a) => {
-     const peers = routes(a.id)
-       .map(find)
-       .filter((p) => p.enabled)
-     return `<div class="agent">
-    <div class="title">${logo(a.platform)}<div><h3>${esc(a.id)}</h3><small>${esc(a.role || provider(a))}</small></div></div>
+   .map(
+     (a) => `<div class="agent">
+    <div class="title">${logo(a.platform)}<div><h3>${esc(a.id)}</h3><small>${esc(a.ask_when || a.role || provider(a))}</small></div></div>
     <div class="transport"><span>${ic(a.wake === 'mailbox' ? 'inbox' : a.wake === 'events' ? 'radio' : 'webhook', 15)}${wakes[a.wake]}</span><small data-status="${esc(a.id)}">${status(a)}</small></div>
-    ${btn(
-      `<span class="peers">${peers
-        .slice(0, 3)
-        .map((p) => logo(p.platform, 'tiny'))
-        .join(
-          '',
-        )}</span>${peers.length ? peers.length + ' peer' + (peers.length === 1 ? '' : 's') : 'No peers'}`,
-      'routes',
-      a.id,
-      'peers-btn plain small',
-      `aria-label="Edit routes for ${esc(a.id)}"`,
-    )}
+    ${btn(ic('route', 15) + contactLabel(a), 'contacts', a.id, 'contact-btn plain small', `aria-label="Contacts for ${esc(a.id)}"`)}
     <div class="actions">${btn('Setup', 'setup', a.id, 'small', `aria-label="Set up ${esc(a.id)}"`)}${tool('Edit ' + a.id, 'settings-2', 'edit', a.id)}</div>
-   </div>`
-   })
+   </div>`,
+   )
    .join('')}</section>`
   if (focus)
     list
       .querySelector(`[data-act="${focus.dataset.act}"][data-id="${focus.dataset.id}"]`)
       ?.focus({ preventScroll: true })
 }
-
 const authKinds = { oauth: 'OAuth 2.1', static: 'Bearer token' }
 const platformNames = Object.fromEntries(Object.entries(platforms).map(([k, p]) => [k, p.name]))
 function connectFields(a, editing = false) {
   return `${editing ? '' : select('Authentication', 'auth', authKinds, a.auth)}
  ${select('Wake method', 'wake', wakes, a.wake)}<div id="wake"></div>`
 }
-function optionPanel(i) {
-  const a = draft[i]
+function optionPanel() {
   modal(
-    'Connection options',
-    `<form id="options">${connectFields(a)}
- <footer>${submit('Apply options')}</footer></form>`,
-    'options',
-    i,
+    'Connection settings',
+    `<form id="options">${connectFields(draft)}
+  <details id="scopes"><summary>Token permissions</summary>${scopeFields(draft.scopes)}</details>
+  <footer>${submit('Apply settings')}</footer></form>`,
   )
-  wakeFields(a)
+  const auth = $('#options').elements.auth
+  auth.onchange = () => ($('#scopes').hidden = auth.value === 'oauth')
+  auth.onchange()
+  wakeFields(draft)
 }
 function editor(a) {
-  const data = a || fresh('mcp')
   modal(
-    a ? 'Edit ' + a.id : 'Add one agent',
-    `<form id="agent" data-id="${esc(a?.id)}">
- ${select('App', 'platform', platformNames, data.platform)}
- ${a ? '' : field('Agent name', 'id', '', nameAttrs + ' placeholder="research"')}
- ${field('Role <span>Optional</span>', 'role', data.role, 'maxlength="200" placeholder="Research assistant"')}
- <label>Ask this agent when<textarea name="ask_when" maxlength="600" placeholder="A claim needs a primary source.">${esc(data.ask_when)}</textarea></label>
- ${connectFields(data, !!a)}
- ${a ? '' : `<details id="scopes"><summary>Token permissions</summary>${scopeFields()}</details>`}
- <footer>${submit(a ? 'Save changes' : 'Create agent')}</footer></form>`,
+    'Edit ' + a.id,
+    `<form id="agent" data-id="${esc(a.id)}">
+ ${select('App', 'platform', platformNames, a.platform)}
+ ${field('Role <span>Optional</span>', 'role', a.role, 'maxlength="200" placeholder="Research assistant"')}
+ <label>Ask this agent about<textarea name="ask_when" maxlength="600" placeholder="Checking a claim against primary sources.">${esc(a.ask_when)}</textarea></label>
+ ${connectFields(a, true)}
+ <footer>${submit('Save changes')}</footer></form>`,
     'edit',
-    a?.id,
+    a.id,
   )
-  const form = $('#agent')
-  if (!a) {
-    const auth = form.elements.auth
-    form.elements.platform.onchange = (e) => {
-      auth.value = platforms[e.target.value].auth
-      auth.onchange()
-    }
-    auth.onchange = () => ($('#scopes').hidden = auth.value === 'oauth')
-    auth.onchange()
-  }
-  wakeFields(data, !!a)
+  wakeFields(a, true)
 }
 function wakeFields(data, editing = false) {
   const form = dialog.querySelector('form')
-  function change() {
+  function change(event) {
     const wake = form.elements.wake.value
     const c = data.wake === wake ? data.config : {}
     const request = editing && data.wake === 'events'
     const eventScope = form.querySelector('input[value=events]')
-    if (eventScope) eventScope.checked = wake === 'events'
+    if (eventScope && event) eventScope.checked = wake === 'events'
     const tip = editing
       ? '<p class="hint">Changing wake settings cancels queued wakes and clears subscriptions. Unread mail remains available.</p>'
       : ''
@@ -592,7 +579,7 @@ function setup(a, secret) {
     `${secret ? note('key-round', 'Save this bearer token now. It is shown only once.', 'warn') : ''}
  ${reveal('MCP endpoint', endpoint)}
  ${setupBlock(a, secret)}${lease}
- <div class="actions wrap">${small('pencil', 'Edit connection', 'edit', a.id)}${small('route', 'Edit routes', 'routes', a.id)}</div>
+ <div class="actions wrap">${small('pencil', 'Edit agent', 'edit', a.id)}${small('route', 'Contacts', 'contacts', a.id)}</div>
  <details class="credentials"><summary>Credentials and access</summary>
  <p>${esc(a.scopes ? 'Bearer token · ' + a.scopes : 'No static credential')}<br>${a.grants} active OAuth grant${a.grants === 1 ? '' : 's'}</p>
  <div class="actions wrap">${a.enabled ? small('key-round', a.scopes ? 'Rotate token' : 'Mint token', 'rotate', a.id) + btn('Revoke all', 'revoke', a.id, 'danger small') + btn('Disable', 'disable', a.id, 'danger small') : btn('Enable', 'enable', a.id, 'small')}</div>
@@ -601,25 +588,58 @@ function setup(a, secret) {
     a.id,
   )
 }
-function editRoutes(a) {
-  const others = agents().filter((b) => b.id !== a.id)
+const contactModes = { both: 'Two-way', send: 'Send only', receive: 'Receive only', none: 'Blocked' }
+function editContacts(a) {
+  const id = a?.id || $('#join').elements.id.value
+  const settings = a?.contacts ?? draft.contacts
+  const contacts = agents().filter((other) => other.id !== a?.id)
+  const rows = contacts
+    .map((other) => {
+      const rule = settings.rules.find((r) => r.id === other.id)
+      const own = rule?.access ?? settings.default
+      const theirs = other.contacts.rules.find((r) => r.id === id)?.access ?? other.contacts.default
+      const constraint = !other.enabled
+        ? 'Disabled'
+        : theirs === 'none'
+          ? 'Blocks this agent'
+          : theirs === 'send'
+            ? 'Only sends to this agent'
+            : theirs === 'receive'
+              ? 'Only receives from this agent'
+              : ''
+      return `<div class="contact" data-peer="${esc(other.id)}">
+      <div class="row"><div class="title">${logo(other.platform, 'tiny')}<div><strong>${esc(other.id)}</strong>${constraint ? '<small>' + constraint + '</small>' : ''}</div></div>
+      ${select(`<span class="sr-only">Access to ${esc(other.id)}</span>`, 'access-' + other.id, contactModes, own)}</div>
+      <details class="policy"><summary>${rule?.review || rule?.handoff ? 'Custom instructions' : 'Optional instructions'}</summary>
+      <label>When to ask ${esc(other.id)}<textarea name="handoff-${esc(other.id)}" maxlength="600" placeholder="${esc(other.ask_when || 'Use the agent’s specialty')}">${esc(rule?.handoff)}</textarea></label>
+      <label class="check"><input type="checkbox" name="review-${esc(other.id)}" ${rule?.review ? 'checked' : ''}>Require my approval before sending</label></details>
+    </div>`
+    })
+    .join('')
   modal(
-    'Routes from ' + a.id,
-    `<p>Choose who can receive messages from ${esc(a.id)}. Replies need a route back. Settings here only affect this direction.</p>
- <form id="routes" data-id="${esc(a.id)}">${
-   others
-     .map((b) => {
-       const policy = rule(a.id, b.id)
-       return `<div class="route"><label class="check">
-   <input type="checkbox" name="to" value="${esc(b.id)}" ${policy ? 'checked' : ''}>${logo(b.platform, 'tiny')}${esc(b.id)}
-   <small>${!b.enabled ? 'Disabled' : rule(b.id, a.id) ? 'Can reply' : 'No return route'}</small></label>
-   <div class="policy"><label>When to ask ${esc(b.id)}<textarea name="handoff-${esc(b.id)}" maxlength="600" placeholder="${esc(b.ask_when || 'Use this agent’s general instructions')}">${esc(policy?.handoff)}</textarea></label>
-   <label class="check"><input type="checkbox" name="review-${esc(b.id)}" ${policy?.review ? 'checked' : ''}>Require my approval before delivery</label></div></div>`
-     })
-     .join('') || empty('route', 'No other agents yet', 'Create a connection to allow a conversation.')
- }
- ${others.length ? '<footer>' + submit('Save routes') + '</footer>' : ''}</form>`,
+    'Contacts for ' + (id || 'new agent'),
+    `<p>Choose who this agent can message. Restrictions on either side apply.</p>
+    <form id="contacts" data-id="${esc(a?.id)}">
+      <div class="contact-default">
+      <label class="check"><input name="future" type="checkbox" ${settings.default === 'both' ? 'checked' : ''}>Allow future agents</label>
+      ${contacts.length ? `<div class="actions">${btn('Allow all', 'set-access', 'both', 'small') + btn('Block all', 'set-access', 'none', 'small')}</div>` : ''}
+      </div>
+      ${rows ? `<div class="contact-list">${rows}</div>` : note('info', 'This is your first agent. You can set individual limits as more agents join.')}
+      <footer>${submit(a ? 'Save contacts' : 'Apply contacts')}</footer>
+    </form>`,
+    'contacts',
+    a?.id,
   )
+}
+function contactSettings(form, data) {
+  const fallback = data.has('future') ? 'both' : 'none'
+  const rules = Array.from(form.querySelectorAll('[data-peer]'), ({ dataset: { peer: id } }) => ({
+    id,
+    access: data.get('access-' + id),
+    handoff: data.get('handoff-' + id).trim(),
+    review: data.has('review-' + id),
+  }))
+  return { default: fallback, rules }
 }
 function settings() {
   modal(
@@ -636,7 +656,7 @@ const reasons = {
   requested: 'An agent asked you to take a look.',
   turn_limit: 'The conversation reached the turn limit.',
   escalated: 'A recipient escalated a message.',
-  route_review: 'You set this route to require approval.',
+  route_review: 'You requested approval for this contact.',
 }
 function activity(tab = 'threads') {
   const tabs = { threads: 'Conversations', deliveries: 'Deliveries', audit: 'Changes' }
@@ -734,14 +754,14 @@ const prompts = {
   revoke: 'Revoke this agent’s credentials and subscriptions?',
   close: 'Permanently close this conversation?',
   resume:
-    'Release eligible unread messages? Mail from removed routes or disabled agents will be permanently suppressed.',
+    'Release eligible unread messages? Mail from blocked contacts or disabled agents will be permanently suppressed.',
   enable: 'Enable this agent? It will need a new credential.',
   'delete-client': 'Remove this client and revoke its grants?',
 }
 async function copy(b, act, id) {
   let value
   if (act === 'copy') value = b.closest('.reveal').querySelector('input').value
-  if (act === 'brief') value = find(id).brief
+  if (act === 'brief') value = b.closest('details').querySelector('pre').textContent
   if (act === 'command') value = 'hermes mcp add holobus --url ' + endpoint
   if (act === 'auth-value')
     value = 'Bearer ' + b.closest('.setup-block').querySelector('.reveal input').value
@@ -803,16 +823,19 @@ document.addEventListener('click', async (e) => {
     if (['copy', 'json', 'brief', 'command', 'auth-value'].includes(act)) return await copy(b, act, id)
     if (act === 'begin') return begin()
     if (act === 'home') return home()
-    if (act === 'choose') return choose(Number(id))
-    if (act === 'pick') return pick(id)
-    if (act === 'options') return optionPanel(Number(id))
+    if (act === 'app') return chooseApp(id)
+    if (act === 'options') return optionPanel()
     if (act === 'settings') return settings()
     if (act === 'activity') return activity(id || 'threads')
     if (act === 'thread') return await thread(id)
-    if (act === 'add') return editor()
     if (act === 'edit') return editor(find(id))
     if (act === 'setup') return setup(find(id))
-    if (act === 'routes') return editRoutes(find(id))
+    if (act === 'contacts') return editContacts(id ? find(id) : null)
+    if (act === 'set-access') {
+      $('#contacts').elements.future.checked = id === 'both'
+      for (const field of dialog.querySelectorAll('[data-peer] select')) field.value = id
+      return
+    }
     if (act === 'inspect') {
       const pending = await api('/api/callback', { id })
       if ($('#requested'))
@@ -849,12 +872,25 @@ document.addEventListener('click', async (e) => {
     fail(err)
   }
 })
-document.addEventListener('input', (e) => {
-  const { name, value, form } = e.target
-  if (form?.id !== 'pair') return
-  const i = Number(name.slice(-1))
-  draft[i][name.startsWith('ask') ? 'ask_when' : 'id'] = value
-})
+document.addEventListener(
+  'toggle',
+  async (e) => {
+    const section = e.target
+    if (!section.matches('.instructions') || !section.open) return
+    const el = section.querySelector('pre')
+    const button = section.querySelector('button')
+    button.disabled = true
+    el.textContent = 'Loading instructions…'
+    try {
+      const { brief } = await api('/api/brief', { id: button.dataset.id })
+      el.textContent = brief
+      button.disabled = false
+    } catch (err) {
+      el.textContent = err.message
+    }
+  },
+  true,
+)
 document.addEventListener('submit', async (e) => {
   e.preventDefault()
   const form = e.target,
@@ -884,9 +920,11 @@ document.addEventListener('submit', async (e) => {
       return location.replace(result.location)
     }
     if (kind === 'options') {
-      Object.assign(draft[panelId], { auth: p.auth, wake: p.wake, config: config(p) })
+      const scopes = data.getAll('scopes').join(' ')
+      if (p.auth === 'static' && !scopes) throw Error('Select at least one token permission.')
+      Object.assign(draft, { auth: p.auth, wake: p.wake, config: config(p), scopes })
+      updateSummary()
       dismiss()
-      drawPair()
       return
     }
     if (kind === 'client') {
@@ -899,50 +937,47 @@ document.addEventListener('submit', async (e) => {
       await refresh()
       return
     }
-    if (kind === 'pair') {
-      const agents = draft.map((a, i) =>
-        a.existing
-          ? { existing: true, id: a.id }
-          : {
-              platform: a.platform,
-              id: p['id' + i],
-              ask_when: p['ask' + i],
-              wake: a.wake,
-              static: a.auth === 'static',
-              config: a.config,
-            },
-      )
-      if (agents[0].id === agents[1].id) throw Error('Choose two different names')
-      if (agents.some((a) => !a.existing && find(a.id)))
-        throw Error('That name is in use. Choose the existing agent or enter another name.')
-      const result = await api('/api/pair', { agents })
-      if (!(await updateAfterCreation(result))) return
-      if (result.agents.every((x) => x.existing)) {
-        home()
-        notice('Connected both agents')
-        return
-      }
-      finish(result)
+    if (kind === 'join') {
+      if (find(id)) throw Error('That name is already in use. Choose another agent name.')
+      const result = await api('/api/add', {
+        id,
+        platform: draft.platform,
+        ask_when: p.ask_when.trim(),
+        wake: draft.wake,
+        config: draft.config,
+        static: draft.auth === 'static',
+        scopes: draft.scopes,
+        contacts:
+          draft.contacts.rules.length || draft.contacts.default === 'none' ? draft.contacts : undefined,
+      })
+      if (await updateAfterCreation(result)) finish(result)
       return
     }
-    const action = kind === 'agent' ? (form.dataset.id ? 'edit' : 'add') : kind
+    if (kind === 'contacts') {
+      const contacts = contactSettings(form, data)
+      if (!id) {
+        draft.contacts = contacts
+        updateSummary()
+      } else {
+        await api('/api/contacts', { id, contacts })
+        await refresh()
+        notice('Contacts saved')
+      }
+      dismiss()
+      return
+    }
+    const action = kind === 'agent' ? 'edit' : kind
     const result = await api('/api/' + action, {
       id,
-      role: p.role,
+      role: p.role?.trim(),
       platform: p.platform,
-      ask_when: p.ask_when,
+      ask_when: p.ask_when?.trim(),
       wake: p.wake,
       config: config(p),
       scopes: data.getAll('scopes').join(' '),
-      static: p.auth !== 'oauth',
-      to: data.getAll('to'),
-      policies: Object.fromEntries(
-        data.getAll('to').map((d) => [d, { handoff: p['handoff-' + d], review: !!p['review-' + d] }]),
-      ),
     })
     if (!(await updateAfterCreation(result))) return
-    if (action === 'add') home()
-    if (result.token || action === 'add') setup(find(id), result.token)
+    if (result.token) setup(find(id), result.token)
     else {
       dismiss()
       notice('Saved')

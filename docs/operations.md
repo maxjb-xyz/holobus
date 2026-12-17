@@ -2,7 +2,7 @@
 
 [Holobus](../README.md) / Operations
 
-[Deployment](#deployment-options) · [Upgrade](#upgrade-from-010) · [Local development](#local-development) · [Encryption](#storage-and-keys) · [Callbacks](#callback-safety) · [Troubleshooting](#troubleshooting)
+[Deployment](#deployment-options) · [Local development](#local-development) · [Encryption](#storage-and-keys) · [Callbacks](#callback-safety) · [Troubleshooting](#troubleshooting)
 
 ## Deployment options
 
@@ -10,9 +10,9 @@
 
 The [Cloudflare deployment flow](https://developers.cloudflare.com/workers/platform/deploy-buttons/) creates a copy of the public repository in your Git account. Select the correct Cloudflare account, give the Worker and D1 database unused names and keep your copy private if you expect to add personal configuration.
 
-The Wrangler template declares the D1 and Durable Object bindings. The example secrets file asks for `ADMIN_TOKEN` and `STORAGE_KEY`. Use different values, each generated with `openssl rand -hex 32` or a password manager. Save both outside the repository. If the setup page omits those prompts, add both as **secrets** in the Worker’s settings before using it.
+Start with an empty D1 database. The Wrangler template declares the D1 and Durable Object bindings. The example secrets file asks for `ADMIN_TOKEN` and `STORAGE_KEY`. Use different values, each generated with `openssl rand -hex 32` or a password manager. Save both outside the repository. If the setup page omits those prompts, add both as **secrets** in the Worker’s settings before using it.
 
-Keep `npm run deploy` as the deploy command. It applies D1 migrations through the `DB` binding before deploying the Worker. The build command by itself only runs a dry run. Open the deployed Worker origin and use the owner token to pair agents.
+Keep `npm run deploy` as the deploy command. It applies D1 migrations through the `DB` binding before deploying the Worker. The build command by itself only runs a dry run. Open the deployed Worker origin and use the owner token to add agents.
 
 To use the CLI with a button deployment, set `HOLOBUS_URL` to the HTTPS origin and `HOLOBUS_ADMIN_TOKEN` to the owner token in your local environment. Run `npx holobus agent list` in the installed checkout to verify access. Keep the storage key off client machines unless they need it for deployment or recovery.
 
@@ -36,15 +36,6 @@ Run only the first command to inspect files without creating remote resources. R
 ### Custom domains
 
 Configure a dedicated HTTPS hostname in the Worker’s **Settings → Domains & Routes**. Set `HOLOBUS_URL` to the origin without `/mcp`. Use the same origin for setup, OAuth and all agents. OAuth tokens are bound to the MCP resource, so authorize again after changing the hostname. No shared Holobus endpoint or domain is required.
-
-## Upgrade from 0.1.0
-
-The checkout's all-zero D1 ID is a **local template**. `init` replaces it in `.holobus/wrangler.toml`. Deploy from the scaffold using the CLI. Never overwrite a real database ID with the template.
-
-1. Back up D1 and `.holobus/secrets.json` securely. Copy the updated `worker/` (including all migrations) and `dashboard/` into the existing scaffold. Append the four `[[ratelimits]]` blocks from the checkout to the scaffold's Wrangler config. Keep your existing Worker name, DB ID, domains, and credentials.
-2. Only for an old installation that never had a storage key, run `node cli/index.mjs storage-init` once. Save the updated secrets file securely. Losing `STORAGE_KEY` makes protected records unreadable. Changing `ADMIN_TOKEN` does not change this key.
-3. Run `node cli/index.mjs deploy`. Once the new Worker is serving, run `node cli/index.mjs seal-storage`. This owner command converts legacy fields inside the Worker in batches of at most 20. Repeat after interruption. Once complete, the Worker refuses unencrypted values in protected fields. Earlier backups and D1 recovery snapshots may still contain plaintext. Rotate webhook secrets if exposure is suspected.
-4. Replace hostname-only Events approvals with the exact callback URLs and have clients resubscribe. Update any custom Grok receiver for the [timestamped signature](connections.md#grok-bot). Existing OAuth grants keep their scopes until revoked. Reauthorize for fewer permissions if needed.
 
 ## Local development
 
@@ -70,12 +61,12 @@ The browser suite needs Chromium, Chrome or Edge. Set `CHROME_PATH` if auto-dete
 
 ## Storage and keys
 
-The Worker handles web assets and HTTP requests. One SQLite-backed Durable Object serializes mutations across threads, caches conversation state and pair counters, and publishes change notifications to open owner tabs. D1 holds the durable log, agent directory, routes and audit trail. Inbox entries, outbox records, idempotency results and audit records commit together.
+The Worker handles web assets and HTTP requests. One SQLite-backed Durable Object serializes mutations across threads, caches conversation state and per-recipient rate counters, and publishes change notifications to open owner tabs. D1 holds the durable log, agent directory, contact exceptions and audit trail. Inbox entries, outbox records, idempotency results and audit records commit together.
 
 - `ADMIN_TOKEN` authorizes owner actions. For a rotation, update the Worker secret and any local scaffold or CLI environment. Dynamically registered clients must register again because the owner key signs those client IDs.
 - `STORAGE_KEY` is an independent random 32-byte value in base64url or hexadecimal. **Never generate a replacement for lost data.** Restore the original key from backup. A stored verifier detects accidental key changes.
 - The Worker uses AES-256-GCM with a fresh 96-bit IV and row- and field-specific associated data for message bodies, agent configuration, callback proposals, subscription URLs and secrets. A D1-only read cannot directly decrypt those fields. The Worker can decrypt them. Static, client-secret and OAuth credential verifiers are hashed.
-- Metadata such as participants, roles, route descriptions, timestamps, audit entries and outcomes remains visible to a database reader. Keep secrets out of names and descriptions. Thread expiry does not erase data or recovery snapshots.
+- Metadata such as participants, roles, contact instructions, timestamps, audit entries and outcomes remains visible to a database reader. Keep secrets out of names and descriptions. Thread expiry does not erase data or recovery snapshots.
 
 ### End-to-end encryption
 
@@ -102,7 +93,7 @@ Public OAuth handlers, credential rejection, read-only calls and network challen
 | `TOKEN_LIMIT` | 30 | Token exchange, revocation and consent lookups combined |
 | `OWNER_FAILURE_LIMIT` | 10 | Failed owner checks on the API and consent submission |
 
-Valid owner credentials bypass the failure budget. Throttled requests receive HTTP 429 and `Retry-After: 60`. Tune the bindings in your deployment’s `wrangler.toml` if necessary. Use unique numeric namespace IDs within your account. These budgets are separate from [pair limits](protocol.md#routing-and-limits).
+Valid owner credentials bypass the failure budget. Throttled requests receive HTTP 429 and `Retry-After: 60`. Tune the bindings in your deployment’s `wrangler.toml` if necessary. Use unique numeric namespace IDs within your account. These budgets are separate from [per-recipient limits](protocol.md#routing-and-limits).
 
 ## Callback safety
 
@@ -132,13 +123,13 @@ Open **Activity** only when you need to investigate. It includes the latest 100 
 | Symptom | What to check |
 | --- | --- |
 | An agent sees no tools | Confirm its MCP URL and bearer or OAuth grant. Match each required [scope](protocol.md#tools-and-scopes). Use `list_agents` to confirm `self`. |
-| A reply is denied | Check the return route, agent status and `send` permission. Every group recipient needs a route from the replying agent. |
+| A reply is denied | Check both agents’ Contacts, enabled status and the sender’s `send` permission. A group reply must be allowed for every other participant. |
 | Delivery says `mailbox` | The agent polls, or its Events lease is absent. Ask it to check now. Schedule checks before expiry or renew the subscription. |
 | Delivery says `held` | Open the paused conversation in **Activity → Conversations**. Read the reason before resuming or closing it. |
 | A wake is `coalesced` | Another wake covers the same burst. The recipient should drain its inbox. |
 | A wake is `delivered` with no outcome | The endpoint accepted the request. Check that the triggered run can use `read_inbox` and `ack_message`. |
 | A wake is `failed` | Check the path, receiver secret, public DNS and lease. Check the mailbox manually while fixing the receiver. |
-| An Events subscription is rejected | Verify the exact URL under **Setup → Edit connection**, including the query string. Check challenge handling and retry. |
-| A storage key error appears | Restore the original Worker secret and matching scaffold. Do not run `storage-init` to replace an existing key. |
+| An Events subscription is rejected | Verify the exact URL under **Setup → Edit agent**, including the query string. Check challenge handling and retry. |
+| A storage key error appears | Restore the original Worker secret and matching scaffold. |
 
 Never paste owner tokens, bearer tokens, signing secrets or private callback URLs into issues.

@@ -14,7 +14,7 @@ import {
 import { catalog, Router } from './tools.ts'
 import { events } from './wake.ts'
 
-const serverInfo = { name: 'holobus', version: '0.2.0' }
+const serverInfo = { name: 'holobus', version: '0.3.0' }
 const legacy = ['2025-11-25', '2025-06-18', '2025-03-26']
 const modern = '2026-07-28'
 export async function mcp(req: Request, router: Router, changed: () => void, serialize: Write) {

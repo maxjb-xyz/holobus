@@ -17,22 +17,20 @@ const help = `Holobus · a private MCP bus on your Cloudflare account
 
   holobus init [--name worker-name] [--scaffold] [--database-id uuid]
   holobus deploy
-  holobus storage-init                      Add a key to an old scaffold
-  holobus seal-storage                      Encrypt legacy D1 records on the Worker
   holobus relay                             Run the optional pinned webhook relay
-  holobus pair <first> <second>             Allow both agents to message and reply
-     [--oauth name] [--existing name]       Repeat either flag for both agents
-     [--first-ask "task"] [--second-ask "task"]
   holobus agent add <name> [--wake mailbox|events|grok|hermes|openclaw]
      [--role "specialty"] [--ask "when to delegate"] [--oauth-only]
      [--platform mcp|chatgpt|claude|hermes|openclaw|grok]
      [--profile sep|chatgpt] [--url https://endpoint/path] [--scopes "read ack"]
+     [--only a,b | --except a,b | --none]
   holobus agent list
   holobus agent rotate|revoke|enable|disable <name>
-  holobus routes <sender> [recipient ...]   Replace outgoing allowlist
+  holobus contacts <name> [--all | --only a,b | --except a,b | --none]
   holobus dashboard                         Show owner URL and token
   holobus keygen | seal [--kid key-id] | open
 
+New agents can message all current and future agents by default.
+Contacts apply in both directions. Each agent’s restrictions stay in effect.
 Use HOLOBUS_WAKE_SECRET for webhook credentials, HOLOBUS_KEY for seal/open.
 Run from the initialization directory, or set HOLOBUS_URL and HOLOBUS_ADMIN_TOKEN.`
 
@@ -89,9 +87,7 @@ function deploy() {
   const config = read('wrangler.toml')
   const secrets = JSON.parse(read('secrets.json'))
   if (!secrets.ADMIN_TOKEN || !secrets.STORAGE_KEY)
-    throw new Error(
-      'Missing Worker secrets. Restore from backup or run storage-init for a pre-encryption upgrade.',
-    )
+    throw new Error('Missing Worker secrets. Restore the original secrets from backup.')
   for (const binding of ['MCP_LIMIT', 'OWNER_FAILURE_LIMIT', 'REGISTER_LIMIT', 'TOKEN_LIMIT'])
     if (!config.includes(binding))
       throw new Error(
@@ -113,7 +109,7 @@ function deploy() {
   const url = log.match(/https:\/\/[a-z0-9.-]+\.workers\.dev\b/i)?.[0]
   if (!url) throw new Error('Set HOLOBUS_URL to your deployed Worker origin')
   write('origin', url)
-  console.log('Dashboard: ' + url + '\nUse holobus dashboard to reveal your owner token.')
+  console.log('Setup URL: ' + url + '\nUse holobus dashboard to reveal your owner token.')
 }
 function connection() {
   const url = new URL(process.env.HOLOBUS_URL || read('origin').trim())
@@ -142,8 +138,8 @@ async function main() {
   const strings = [
     'name',
     'platform',
-    'first-ask',
-    'second-ask',
+    'only',
+    'except',
     'database-id',
     'wake',
     'url',
@@ -166,71 +162,57 @@ async function main() {
     options: {
       ...Object.fromEntries(strings.map((s) => [s, { type: 'string' }])),
       'oauth-only': { type: 'boolean' },
-      oauth: { type: 'string', multiple: true, default: [] },
-      existing: { type: 'string', multiple: true, default: [] },
+      all: { type: 'boolean' },
+      none: { type: 'boolean' },
       scaffold: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   })
   if (!cmd || opt.help) return console.log(help)
+  const modes = ['all', 'none', 'only', 'except'].filter((key) => opt[key] !== undefined)
+  if (modes.length > 1 || (modes.length && !(cmd === 'contacts' || (cmd === 'agent' && sub === 'add'))))
+    throw new Error('Use a single contact option with agent add or contacts.')
+  const mode = modes[0]
+  const selected = mode === 'only' || mode === 'except' ? opt[mode].split(',').map((s) => s.trim()) : []
+  if (selected.some((id) => !id)) throw new Error('Specify comma-separated agent names.')
+  const contacts = mode
+    ? {
+        default: mode === 'only' || mode === 'none' ? 'none' : 'both',
+        rules: selected.map((id) => ({ id, access: mode === 'only' ? 'both' : 'none' })),
+      }
+    : undefined
   if (cmd === 'init') return init(opt)
   if (cmd === 'deploy') return deploy()
   if (cmd === 'relay') return (await import('./relay.mjs')).startRelay()
-  if (cmd === 'storage-init') {
-    const secrets = JSON.parse(read('secrets.json'))
-    if (secrets.STORAGE_KEY) throw new Error('STORAGE_KEY already exists. Refusing to replace it.')
-    if (!secrets.ADMIN_TOKEN) throw new Error('Missing ADMIN_TOKEN. Restore secrets.json from backup.')
-    write('secrets.json', JSON.stringify({ ...secrets, STORAGE_KEY: generate() }))
-    return console.log('Storage key added. Back up .holobus/secrets.json securely before deploying.')
-  }
-  if (cmd === 'seal-storage') {
-    let total = 0
-    while (true) {
-      const result = await admin('seal-storage', {})
-      if (result.done) return console.log('Storage protected. Encrypted ' + total + ' legacy fields.')
-      if (!Number.isSafeInteger(result.processed) || result.processed <= 0)
-        throw new Error('Storage migration did not advance.')
-      total += result.processed
-      console.log('Encrypted ' + total + ' fields…')
-    }
-  }
   if (cmd === 'dashboard') return output(connection())
   if (cmd === 'keygen') return console.log(generate())
   if (cmd === 'seal')
     return output(seal(process.env.HOLOBUS_KEY, opt.kid || 'default', readFileSync(0, 'utf8')))
   if (cmd === 'open')
     return process.stdout.write(open(process.env.HOLOBUS_KEY, JSON.parse(readFileSync(0, 'utf8'))))
-  if (cmd === 'pair') {
-    const names = [sub, id]
-    if (
-      !sub ||
-      !id ||
-      rest.length ||
-      [...opt.existing, ...opt.oauth].some((n) => !names.includes(n)) ||
-      opt.oauth.some((n) => opt.existing.includes(n))
-    )
-      throw new Error('Use pair <first> <second> [--oauth name] [--existing name]')
-    const agents = names.map((name, index) => {
-      if (opt.existing.includes(name)) return { id: name, existing: true }
-      const platform = ['hermes', 'openclaw', 'chatgpt', 'grok', 'claude'].includes(name) ? name : 'mcp'
-      return {
-        id: name,
-        platform,
-        ask_when: opt[index ? 'second-ask' : 'first-ask'],
-        static: !opt['oauth-only'] && !opt.oauth.includes(name),
-      }
-    })
-    return output(await admin('pair', { agents }))
+  if (cmd === 'contacts' && sub && !id) {
+    if (contacts) return output(await admin('contacts', { id: sub, contacts }))
+    const agent = (await admin('state')).agents.find((a) => a.id === sub)
+    if (!agent) throw new Error('Unknown agent')
+    return output(agent.contacts)
   }
-  if (cmd === 'routes' && sub)
-    return output(await admin('routes', { id: sub, to: id ? [id, ...rest] : [] }))
   if (cmd === 'agent' && sub === 'list') return output((await admin('state')).agents)
-  if (cmd === 'agent' && id && ['add', 'rotate', 'revoke', 'disable', 'enable'].includes(sub)) {
+  if (
+    cmd === 'agent' &&
+    id &&
+    !rest.length &&
+    ['add', 'rotate', 'revoke', 'disable', 'enable'].includes(sub)
+  ) {
     const { wake = 'mailbox', url, host, header, prefix, encoding, role, ask, scopes } = opt
     return output(
       await admin(sub, {
         id,
-        platform: opt.platform,
+        contacts,
+        platform:
+          opt.platform ??
+          (wake === 'mailbox' && ['chatgpt', 'claude', 'grok', 'hermes', 'openclaw'].includes(id)
+            ? id
+            : undefined),
         wake,
         role,
         ask_when: ask,

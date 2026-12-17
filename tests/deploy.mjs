@@ -66,15 +66,21 @@ try {
   const fake = await fetch(origin + '/secrets.json')
   assert.equal(fake.status, 404)
   const auth = { HOLOBUS_URL: origin, HOLOBUS_ADMIN_TOKEN: secrets.ADMIN_TOKEN }
-  const pair = JSON.parse(
-    await run(temp, cli, ['pair', 'writer', 'research', '--second-ask', 'Check claims'], auth),
-  )
-  assert.equal(pair.mcp, origin + '/mcp')
+  const agents = []
+  for (const [id, task] of [
+    ['writer', 'Edit drafts'],
+    ['research', 'Check claims'],
+    ['archive', 'Find records'],
+  ]) {
+    const agent = JSON.parse(await run(temp, cli, ['agent', 'add', id, '--ask', task], auth))
+    assert.equal(agent.mcp, origin + '/mcp')
+    agents.push(agent)
+  }
   const post = async (i, name, args = {}) => {
-    const res = await fetch(pair.mcp, {
+    const res = await fetch(agents[i].mcp, {
       method: 'POST',
       headers: {
-        authorization: 'Bearer ' + pair.agents[i].token,
+        authorization: 'Bearer ' + agents[i].token,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
       },
@@ -90,6 +96,11 @@ try {
     assert.ok(rpc.result?.structuredContent, name + ' failed')
     return rpc.result.structuredContent
   }
+  for (const [i, agent] of agents.entries()) {
+    const directory = await post(i, 'list_agents')
+    assert.equal(directory.self, agent.id)
+    assert.equal(directory.agents.filter((a) => a.can_send && a.can_reply).length, 2)
+  }
   const first = await post(0, 'send_message', { to: 'research', body: 'Verify this claim.' })
   assert.equal((await post(1, 'read_inbox')).messages[0].message_id, first.message_id)
   await post(1, 'reply_thread', { thread_id: first.thread_id, body: 'Checked.' })
@@ -98,7 +109,7 @@ try {
   assert.equal(reply.content.body, 'Checked.')
   await post(0, 'ack_message', { message_id: reply.message_id })
   console.log(
-    'Wrangler passed · local keys, scaffold, D1 migrations, dry-run deploy, assets, CLI pair, MCP round trip',
+    'Wrangler passed · local keys, scaffold, D1 migrations, dry-run deploy, assets, automatic network, MCP round trip',
   )
 } finally {
   await worker?.stop()

@@ -1,12 +1,12 @@
 import { permissions, redirectURI } from './auth.ts'
-import { check, digest, list, name, object, random, scopes, str, type Agent, type Row } from './core.ts'
-import { agentInstructions, envelope, Router } from './tools.ts'
+import { check, digest, name, object, random, scopes, str, type Agent, type Row } from './core.ts'
+import { envelope, Router } from './tools.ts'
 import { configure, queue } from './wake.ts'
 
 export async function snapshot(router: Router) {
   const db = router.db
   await db.ready()
-  const [agents, routes, threads, deliveries, audit, clients] = await db.batch([
+  const [agents, rules, threads, deliveries, audit, clients] = await db.batch([
     db.sql(
       `SELECT a.*, (SELECT scopes FROM credentials WHERE agent=a.id AND kind='static') scopes,
       (SELECT COUNT(DISTINCT family) FROM credentials WHERE agent=a.id AND kind='refresh' AND used=0 AND expires>?) grants,
@@ -18,7 +18,7 @@ export async function snapshot(router: Router) {
       Date.now(),
       Date.now(),
     ),
-    db.sql('SELECT src,dst,handoff,review FROM routes ORDER BY src,dst'),
+    db.sql('SELECT agent,peer AS id,access,handoff,review FROM contact_rules ORDER BY agent,peer'),
     db.sql(`SELECT t.*,(SELECT count(*) FROM messages WHERE thread_id=t.id) messages FROM threads t
       WHERE needs_human=1 OR id IN (SELECT id FROM threads ORDER BY updated DESC LIMIT 100)
       ORDER BY needs_human DESC,updated DESC`),
@@ -27,24 +27,19 @@ export async function snapshot(router: Router) {
     db.sql('SELECT * FROM audit ORDER BY seq DESC LIMIT 60'),
     db.sql('SELECT id,label,redirects,secret_hash IS NOT NULL AS confidential FROM clients'),
   ])
-  const directory = new Map(agents.results.filter((a) => a.enabled).map((a) => [a.id, a]))
-  const outbound = new Map<unknown, Map<unknown, Row>>()
-  for (const route of routes.results) {
-    if (!outbound.has(route.src)) outbound.set(route.src, new Map())
-    outbound.get(route.src)!.set(route.dst, route)
+  const exceptions = new Map<string, Row[]>()
+  for (const { agent, review, ...rule } of rules.results) {
+    if (!exceptions.has(agent)) exceptions.set(agent, [])
+    exceptions.get(agent)!.push({ ...rule, review: !!review })
   }
   return {
     agents: await Promise.all(
-      agents.results.map(async (row: Row) => {
+      agents.results.map(async ({ contact_default, ...row }: Row) => {
         const { secret, ...config } = await db.config({ id: row.id, config: row.config })
-        const peers = [...(outbound.get(row.id)?.values() ?? [])]
-          .filter((r) => directory.has(r.dst))
-          .map((r) => ({ ...directory.get(r.dst), ...r, can_reply: outbound.get(r.dst)?.has(row.id) }))
-        const brief = agentInstructions(row, peers, row.scopes?.split(' ') ?? scopes)
-        return { ...row, config, brief }
+        const contacts = { default: contact_default, rules: exceptions.get(row.id) ?? [] }
+        return { ...row, config, contacts }
       }),
     ),
-    routes: routes.results,
     threads: threads.results.map((t: Row) => ({ ...t, members: JSON.parse(t.members) })),
     deliveries: deliveries.results,
     audit: audit.results,
@@ -100,57 +95,66 @@ async function create(db: Database, stmts: D1PreparedStatement[], p: Row, now: n
     ),
     db.audit('owner', 'add', id),
   )
+  if (p.contacts !== undefined) stmts.push(...(await contactChanges(db, id, p.contacts)))
   const token =
     p.static === false ? undefined : await issueToken(db, stmts, id, p.scopes ?? scopes.join(' '))
   return { id, token }
 }
 
-// Both directions and any new identities commit together. Reusing an identity
-// must be explicit and must never rotate credentials or erase existing policy.
-async function pair(db: Database, p: Row, now: number) {
-  check(Array.isArray(p.agents) && p.agents.length === 2, 'Choose two agents')
-  const entries: Row[] = p.agents.map(object)
-  const ids = entries.map((a) => name(a.id))
-  check(ids[0] !== ids[1], 'Choose two different names')
-  const stmts: D1PreparedStatement[] = []
-  const agents = []
-  for (const [i, entry] of entries.entries()) {
-    const id = ids[i]
-    if (entry.existing === true) {
-      check(
-        await db.one('SELECT id FROM agents WHERE id=? AND enabled=1', id),
-        'Unknown or disabled agent',
-        409,
-      )
-      const routes = await db.one('SELECT COUNT(*) n FROM routes WHERE src=? AND dst<>?', id, ids[1 - i])
-      check(routes!.n < 64, 'Too many routes', 409)
-      agents.push({ id, existing: true })
-    } else {
-      const minimal = 'directory read send ack' + (entry.wake === 'events' ? ' events' : '')
-      agents.push(await create(db, stmts, { ...entry, scopes: minimal }, now))
-    }
-  }
-  for (const [i, src] of ids.entries()) {
-    stmts.push(
-      db.sql('INSERT INTO routes(src,dst) VALUES(?,?) ON CONFLICT(src,dst) DO NOTHING', src, ids[1 - i]),
+// One node owns its settings. The routes view applies the other node's
+// restrictions too. An access-only edit keeps custom instructions and approval.
+async function contactChanges(db: Database, id: string, input: unknown) {
+  const settings = object(input)
+  const fallback = settings.default
+  check(fallback === 'both' || fallback === 'none', 'Choose a valid contact default')
+  check(Array.isArray(settings.rules) && Object.keys(settings).length === 2, 'Expected contact rules')
+  const agents = new Set((await db.all('SELECT id FROM agents')).map((a) => a.id))
+  const previous = await db.all('SELECT peer,handoff,review FROM contact_rules WHERE agent=?', id)
+  const rules = new Map<string, Row>()
+  for (const entry of settings.rules) {
+    const rule = object(entry)
+    const peer = name(rule.id)
+    check(peer !== id && agents.has(peer), 'Unknown or invalid contact')
+    check(!rules.has(peer), 'Repeated contact')
+    check(
+      Object.keys(rule).every((k) => ['id', 'access', 'handoff', 'review'].includes(k)),
+      'Unknown contact setting',
     )
+    check(['both', 'send', 'receive', 'none'].includes(rule.access), 'Invalid contact access')
+    check(rule.review === undefined || typeof rule.review === 'boolean', 'Invalid approval setting')
+    if (rule.handoff !== undefined && rule.handoff !== '') str(rule.handoff, 600)
+    rules.set(peer, rule)
   }
-  stmts.push(db.audit('owner', 'pair', ids.join(' ↔ ')))
-  await db.batch(stmts)
-  return { agents }
+  for (const old of previous) {
+    const rule = rules.get(old.peer) ?? { id: old.peer, access: fallback }
+    rule.handoff ??= old.handoff
+    rule.review ??= !!old.review
+    rules.set(old.peer, rule)
+  }
+  const exceptions = [...rules.values()].filter((r) => r.access !== fallback || r.handoff || r.review)
+  return [
+    db.sql('UPDATE agents SET contact_default=? WHERE id=?', fallback, id),
+    db.sql('DELETE FROM contact_rules WHERE agent=?', id),
+    db.sql(
+      `INSERT INTO contact_rules(agent,peer,access,handoff,review)
+      SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.access'),
+        coalesce(json_extract(value,'$.handoff'),''),coalesce(json_extract(value,'$.review'),0)
+      FROM json_each(?)`,
+      id,
+      JSON.stringify(exceptions),
+    ),
+  ]
 }
 
 export async function manage(router: Router, action: string, p: Row) {
   const db = router.db
   const now = Date.now()
-  if (action === 'pair') return pair(db, p, now)
   if (action === 'add') {
     const stmts: D1PreparedStatement[] = []
     const result = await create(db, stmts, p, now)
     await db.batch(stmts)
     return result
   }
-  if (action === 'seal-storage') return db.backfill()
   if (action === 'callback') {
     const agent = name(p.id)
     const row = await db.one(
@@ -194,10 +198,9 @@ export async function manage(router: Router, action: string, p: Row) {
       // One fresh pointer per recipient. Recheck current routes before releasing.
       const pending = await db.all(
         `SELECT i.recipient,i.sender,i.message_id,a.id,a.wake,
-          (a.enabled=1 AND src.enabled=1 AND r.dst IS NOT NULL) AS allowed
+          EXISTS(SELECT 1 FROM routes WHERE src=i.sender AND dst=i.recipient) AS allowed
         FROM inbox i JOIN messages m ON m.id=i.message_id
-        JOIN agents a ON a.id=i.recipient JOIN agents src ON src.id=i.sender
-        LEFT JOIN routes r ON r.src=i.sender AND r.dst=i.recipient
+        JOIN agents a ON a.id=i.recipient
         WHERE m.thread_id=? AND i.outcome IS NULL ORDER BY m.rowid DESC`,
         tid,
       )
@@ -221,8 +224,7 @@ export async function manage(router: Router, action: string, p: Row) {
           db.sql(
             `UPDATE inbox SET outcome='suppressed',handled=?
         WHERE outcome IS NULL AND message_id IN (SELECT id FROM messages WHERE thread_id=?)
-        AND NOT EXISTS (SELECT 1 FROM routes r JOIN agents s ON s.id=r.src AND s.enabled=1
-          JOIN agents a ON a.id=r.dst AND a.enabled=1 WHERE r.src=inbox.sender AND r.dst=inbox.recipient)`,
+        AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.src=inbox.sender AND r.dst=inbox.recipient)`,
             now,
             tid,
           ),
@@ -265,6 +267,11 @@ export async function manage(router: Router, action: string, p: Row) {
     ])
     return { ok: true }
   }
+  check(
+    ['edit', 'contacts', 'brief', 'revoke', 'disable', 'enable', 'rotate'].includes(action),
+    'Unknown action',
+    404,
+  )
   const id = name(p.id)
   const existing = await db.one<Agent>('SELECT * FROM agents WHERE id=?', id)
   const stmts = [db.audit('owner', action, id)]
@@ -280,7 +287,32 @@ export async function manage(router: Router, action: string, p: Row) {
     )
   }
   check(existing, 'Unknown agent', 404)
-  if (action === 'edit') {
+  if (action === 'brief') {
+    const credential = await db.one("SELECT scopes FROM credentials WHERE kind='static' AND agent=?", id)
+    return {
+      brief: await router.instructions(
+        { id, scopes: credential?.scopes.split(' ') ?? scopes },
+        existing,
+      ),
+    }
+  }
+  if (action === 'contacts') {
+    // Cancel blocked pushes in the policy transaction. Reopening access before
+    // the alarm must not revive them. Other senders in the burst stay eligible.
+    stmts.push(
+      ...(await contactChanges(db, id, p.contacts)),
+      db.sql(
+        `UPDATE deliveries SET status='cancelled',burst_id=NULL
+        WHERE burst_id IS NOT NULL AND status IN ('pending','coalesced') AND EXISTS (
+          SELECT 1 FROM inbox i WHERE i.message_id=deliveries.message_id AND i.recipient=deliveries.recipient
+          AND (i.sender=? OR i.recipient=?)
+          AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.src=i.sender AND r.dst=i.recipient)
+        )`,
+        id,
+        id,
+      ),
+    )
+  } else if (action === 'edit') {
     const wake = p.wake || 'mailbox'
     const previous = await db.open('agents.config', id, existing.config)
     const config = JSON.stringify(
@@ -299,49 +331,23 @@ export async function manage(router: Router, action: string, p: Row) {
         id,
       ),
     )
-  } else {
-    if (action === 'routes') {
-      const destinations = list(p.to, 64)
-      check(!destinations.includes(id), 'Self routes are disabled')
-      const valid = (await db.all('SELECT id FROM agents')).map((a) => a.id)
-      check(
-        destinations.every((d) => valid.includes(d)),
-        'Unknown recipient',
-      )
-      const old = await db.all('SELECT * FROM routes WHERE src=?', id)
+  } else if (action === 'revoke' || action === 'disable' || action === 'enable') {
+    if (action !== 'enable') {
+      stmts.push(db.sql('DELETE FROM credentials WHERE agent=?', id))
       stmts.push(
-        db.sql('DELETE FROM routes WHERE src=?', id),
-        ...destinations.map((d) => {
-          const policy =
-            p.policies && Object.hasOwn(p.policies, d) ? p.policies[d] : old.find((r) => r.dst === d)
-          const handoff = policy?.handoff ? str(policy.handoff, 600) : ''
-          return db.sql(
-            'INSERT INTO routes(src,dst,handoff,review) VALUES(?,?,?,?)',
-            id,
-            d,
-            handoff,
-            policy?.review ? 1 : 0,
-          )
-        }),
+        db.sql(
+          "UPDATE deliveries SET status='cancelled',burst_id=NULL WHERE burst_id IS NOT NULL AND status IN ('pending','coalesced') AND message_id IN (SELECT id FROM messages WHERE sender=?)",
+          id,
+        ),
       )
-    } else if (action === 'revoke' || action === 'disable' || action === 'enable') {
-      if (action !== 'enable') {
-        stmts.push(db.sql('DELETE FROM credentials WHERE agent=?', id))
-        stmts.push(
-          db.sql(
-            "UPDATE deliveries SET status='cancelled',burst_id=NULL WHERE burst_id IS NOT NULL AND status IN ('pending','coalesced') AND message_id IN (SELECT id FROM messages WHERE sender=?)",
-            id,
-          ),
-        )
-        clearWakes()
-      }
-      if (action !== 'revoke')
-        stmts.push(db.sql('UPDATE agents SET enabled=? WHERE id=?', action === 'enable' ? 1 : 0, id))
-    } else check(action === 'rotate', 'Unknown action', 404)
-  }
-  if (action === 'rotate') {
+      clearWakes()
+    }
+    if (action !== 'revoke')
+      stmts.push(db.sql('UPDATE agents SET enabled=? WHERE id=?', action === 'enable' ? 1 : 0, id))
+  } else {
     check(existing.enabled, 'Enable agent before rotating')
-    token = await issueToken(db, stmts, id, p.scopes ?? scopes.join(' '))
+    const old = await db.one("SELECT scopes FROM credentials WHERE kind='static' AND agent=?", id)
+    token = await issueToken(db, stmts, id, p.scopes ?? old?.scopes ?? scopes.join(' '))
   }
   await db.batch(stmts)
   return { id, token }

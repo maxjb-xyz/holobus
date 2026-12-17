@@ -9,10 +9,22 @@ export const esc = (value) =>
 export const platforms = {
   chatgpt: { name: 'ChatGPT', logo: 'openai', auth: 'oauth', example: 'Data analysis' },
   claude: { name: 'Claude', logo: 'claude', auth: 'oauth', example: 'Editing drafts' },
-  hermes: { name: 'Hermes Agent', logo: 'hermesagent', auth: 'static', example: 'Checking sources' },
+  hermes: {
+    name: 'Hermes Agent',
+    short: 'Hermes',
+    logo: 'hermesagent',
+    auth: 'static',
+    example: 'Checking sources',
+  },
   openclaw: { name: 'OpenClaw', logo: 'openclaw', auth: 'static', example: 'Local projects' },
-  grok: { name: 'Grok Bot', logo: 'grokbot', auth: 'static', example: 'Latest news' },
-  mcp: { name: 'Other MCP client', logo: 'mcp', auth: 'static', example: 'Reviewing code' },
+  grok: { name: 'Grok Bot', short: 'Grok', logo: 'grokbot', auth: 'static', example: 'Latest news' },
+  mcp: {
+    name: 'Other MCP client',
+    short: 'Other MCP',
+    logo: 'mcp',
+    auth: 'static',
+    example: 'Reviewing code',
+  },
 }
 export const wakes = {
   mailbox: 'Mailbox',
@@ -73,7 +85,7 @@ export function reveal(label, value, secret = false) {
 }
 
 const permissions = {
-  directory: ['Directory', 'See roles and routes'],
+  directory: ['Directory', 'See contacts and roles'],
   read: ['Read', 'Check this inbox'],
   send: ['Send', 'Message and reply'],
   ack: ['Acknowledge', 'Mark items handled'],

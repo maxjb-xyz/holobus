@@ -114,7 +114,8 @@ export async function boot({
     return data
   }
   const add = async (id, extras = {}) => (await api('add', { id, ...extras })).token
-  const routes = (id, ...to) => api('routes', { id, to })
+  const contacts = (id, fallback, rules = [], status = 200) =>
+    api('contacts', { id, contacts: { default: fallback, rules } }, status)
   async function rpc(token, method, params = {}, headers = {}) {
     const res = await request('/mcp', token, { jsonrpc: '2.0', method, params, id: 1 }, headers)
     const data = await res.json()
@@ -132,5 +133,5 @@ export async function boot({
     if (msg.result.isError) throw new Error(msg.result.content[0].text)
     return msg.result.structuredContent
   }
-  return { mf, db, deliveries, request, api, add, routes, rpc, tool, close: () => mf.dispose() }
+  return { mf, db, deliveries, request, api, add, contacts, rpc, tool, close: () => mf.dispose() }
 }

@@ -101,7 +101,7 @@ test('Grok header options, Hermes signature and OpenClaw token dialects', async 
 test('Events verifies endpoints, renews, signs pointer-only bursts, retries and unsubscribes', async (t) => {
   const bus = await boot()
   t.after(bus.close)
-  const { api, add, routes, deliveries, rpc, tool } = bus
+  const { api, add, deliveries, rpc, tool } = bus
   const host = 'events.example.org'
   const bot = await add('dots', {
     wake: 'events',
@@ -110,7 +110,6 @@ test('Events verifies endpoints, renews, signs pointer-only bursts, retries and 
     },
   })
   const a = await add('sender')
-  await routes('sender', 'dots')
   const params = {
     name: 'inbox.message',
     delivery: { mode: 'webhook', url: 'https://' + host + '/retry', secret },
@@ -200,7 +199,6 @@ test('ChatGPT profile advertises events and waits for owner to approve discovere
   const config = { profile: 'chatgpt' }
   const bot = await bus.add('dot', { wake: 'events', config })
   const sender = await bus.add('peer')
-  await bus.routes('peer', 'dot')
   const info = await bus.rpc(bot, 'initialize')
   assert.deepEqual(info.result.capabilities.events, {})
   const params = {
@@ -240,11 +238,9 @@ test('owner review holds an entire channel and approval sends only pointers via 
       config: { secret, url: 'https://' + wake + '.example.org' },
     })
   }
-  await bus.api('routes', {
-    id: 'writer',
-    to: destinations,
-    policies: { grok: { review: true, handoff: 'Check a trend' } },
-  })
+  await bus.contacts('writer', 'both', [
+    { id: 'grok', access: 'both', review: true, handoff: 'Check a trend' },
+  ])
   const { thread_id } = await bus.tool(sender, 'create_channel', {
     name: 'roundtable',
     members: destinations,

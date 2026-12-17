@@ -30,8 +30,6 @@ test('packaged CLI scaffold, agent commands and official MCP SDK interoperate', 
   assert.ok(existsSync(file('dashboard/index.html')))
   const first = readFileSync(file('secrets.json'), 'utf8')
   assert.notEqual(JSON.parse(first).ADMIN_TOKEN, JSON.parse(first).STORAGE_KEY)
-  await assert.rejects(cli('storage-init'), /already exists/)
-  assert.match(await cli('seal-storage'), /Encrypted 0 legacy fields/)
   await cli('init', '--scaffold')
   assert.equal(readFileSync(file('secrets.json'), 'utf8'), first)
   const { token, mcp } = JSON.parse(
@@ -39,7 +37,6 @@ test('packaged CLI scaffold, agent commands and official MCP SDK interoperate', 
   )
   assert.equal(mcp, origin + '/mcp')
   const peer = JSON.parse(await cli('agent', 'add', 'peer', '--ask', 'Proofreading'))
-  await cli('routes', 'cli', 'peer')
   assert.equal(JSON.parse(await cli('agent', 'list')).length, 2)
   const client = new Client({ name: 'holobus-tests', version: '1.0.0' })
   const transport = new StreamableHTTPClientTransport(new URL(mcp), {
@@ -51,7 +48,7 @@ test('packaged CLI scaffold, agent commands and official MCP SDK interoperate', 
     const agents = await client.callTool({ name: 'list_agents', arguments: {} })
     assert.equal(agents.structuredContent.agents.find((a) => a.id === 'peer').ask_when, 'Proofreading')
     const secret = generate()
-    const body = seal(secret, 'pair', 'private draft')
+    const body = seal(secret, 'key1', 'private draft')
     const result = await client.callTool({ name: 'send_message', arguments: { to: 'peer', body } })
     assert.ok(result.structuredContent.message_id)
     const inbox = await bus.tool(peer.token, 'read_inbox')

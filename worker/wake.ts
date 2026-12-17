@@ -486,11 +486,12 @@ export async function settleBursts(db: Store) {
 export async function deliver(db: ProtectedStore, id: string) {
   const row = await db.one(
     `SELECT d.*,a.config,a.enabled,a.wake,m.thread_id,m.sender,m.created,t.needs_human,t.expires_at,
-    s.expires,s.url,s.secret,r.src,i.outcome FROM deliveries d JOIN agents a ON a.id=d.recipient
+    s.expires,s.url,s.secret,i.outcome,
+    EXISTS(SELECT 1 FROM routes WHERE src=m.sender AND dst=d.recipient) AS allowed
+    FROM deliveries d JOIN agents a ON a.id=d.recipient
     JOIN inbox i ON i.message_id=d.message_id AND i.recipient=d.recipient
     JOIN messages m ON m.id=d.message_id JOIN threads t ON t.id=m.thread_id
     LEFT JOIN subscriptions s ON s.id=d.subscription
-    LEFT JOIN routes r ON r.src=m.sender AND r.dst=d.recipient
     WHERE d.id=? AND d.status='pending'`,
     id,
   )
@@ -500,7 +501,7 @@ export async function deliver(db: ProtectedStore, id: string) {
   if (
     !row.enabled ||
     row.outcome ||
-    !row.src ||
+    !row.allowed ||
     row.wake !== row.adapter ||
     row.needs_human ||
     row.expires_at <= Date.now() ||

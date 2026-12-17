@@ -23,7 +23,7 @@ export async function dispatch(
     check(req.method === 'POST' && path.startsWith('/api/'), 'Not found', 404)
     const action = path.slice(5)
     const result = await manage(router, action, await parse(req))
-    if (!['thread', 'callback'].includes(action)) changed()
+    if (!['thread', 'callback', 'brief'].includes(action)) changed()
     return json({ ...result, mcp: origin + '/mcp' })
   } catch (err) {
     return failure(path, err)
@@ -150,7 +150,8 @@ export class Bus extends DurableObject<Env> {
         () => this.publish(),
         () => this.live(),
       )
-    if (req.method === 'GET' || path === '/api/thread' || path === '/api/callback') return handle()
+    if (req.method === 'GET' || ['/api/thread', '/api/callback', '/api/brief'].includes(path))
+      return handle()
     return this.serialize(handle)
   }
   async alarm() {

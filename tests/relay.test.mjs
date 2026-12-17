@@ -77,7 +77,6 @@ test('Worker sends verification and pointer via encrypted relay, with no fallbac
   t.after(bus.close)
   const bot = await bus.add('bot', { wake: 'events', config: { urls: [target, target + 'x'] } })
   const sender = await bus.add('sender')
-  await bus.routes('sender', 'bot')
   const secret = 'whsec_' + randomBytes(32).toString('base64')
   const subscribe = (url) =>
     bus.rpc(bot, 'events/subscribe', {

@@ -7,17 +7,15 @@ before(async () => {
   bus = await boot()
 })
 after(async () => await bus?.close())
-async function pair(id) {
+async function newAgents(id) {
   const a = await bus.add(id + 'a'),
     b = await bus.add(id + 'b')
-  await bus.routes(id + 'a', id + 'b')
-  await bus.routes(id + 'b', id + 'a')
   return [a, b]
 }
 
 test('replies bind to membership, parent message, TTL and hop cap', async () => {
   const { tool, add } = bus
-  const [a, b] = await pair('hop')
+  const [a, b] = await newAgents('hop')
   const x = await add('unrelated')
   const { thread_id, message_id } = await tool(a, 'send_message', { to: 'hopb', body: 'question' })
   const reply = { thread_id, in_reply_to: message_id, body: 'result' }
@@ -36,7 +34,7 @@ test('replies bind to membership, parent message, TTL and hop cap', async () => 
 })
 test('20 consecutive appends trip breaker, owner can resume; explicit escalation blocks reads and writes', async () => {
   const { api, tool } = bus
-  const [a, b] = await pair('turn')
+  const [a, b] = await newAgents('turn')
   let result
   for (let i = 1; i <= 20; i++) {
     result = await tool(i % 2 ? a : b, 'send_message', {
@@ -60,8 +58,8 @@ test('20 consecutive appends trip breaker, owner can resume; explicit escalation
   await assert.rejects(tool(b, 'reply_thread', { thread_id, body: 'after close' }), /expired/)
 })
 test('concurrent retries commit once and per-pair minute limits span threads', async () => {
-  const { tool, add, routes } = bus
-  const [a, b] = await pair('rate')
+  const { tool, add } = bus
+  const [a, b] = await newAgents('rate')
   const ask = { to: 'rateb', body: 'one' }
   const duplicates = await Promise.all(
     Array.from({ length: 10 }, () => tool(a, 'send_message', ask, 'same')),
@@ -72,12 +70,11 @@ test('concurrent retries commit once and per-pair minute limits span threads', a
   assert.equal((await tool(b, 'read_inbox')).messages.length, 10)
   await assert.rejects(tool(a, 'send_message', ask), /rate exceeded/)
   await add('other')
-  await routes('ratea', 'rateb', 'other')
   await tool(a, 'send_message', { to: 'other', body: 'separate' })
 })
 test('rolling daily count survives cold start from D1 history', async () => {
   const { db, tool } = bus
-  const [a] = await pair('day')
+  const [a] = await newAgents('day')
   const before = Date.now() - 3600000
   await db.prepare('INSERT INTO threads VALUES(\'old\',NULL,\'["daya","dayb"]\',0,0,0,0,NULL,0)').run()
   await db
@@ -95,20 +92,19 @@ test('rolling daily count survives cold start from D1 history', async () => {
   await assert.rejects(tool(a, 'send_message', { to: 'dayb', body: '101' }), /rate exceeded/)
 })
 test('channels use all-or-nothing directed ACLs, independent acknowledgements and named routing', async () => {
-  const { add, routes, tool } = bus
+  const { add, contacts, tool } = bus
   const a = await add('lead'),
     b = await add('build'),
     c = await add('edit')
-  await routes('lead', 'build', 'edit')
   const { thread_id } = await tool(a, 'create_channel', { name: 'release', members: ['build', 'edit'] })
   const sent = await tool(a, 'send_message', { to: '#release', body: 'review' })
   assert.equal(sent.thread_id, thread_id)
   await tool(b, 'ack_message', { message_id: sent.message_id })
   assert.equal((await tool(c, 'read_inbox')).messages.length, 1)
-  await routes('build', 'lead')
+  await contacts('build', 'both', [{ id: 'edit', access: 'receive' }])
   await assert.rejects(tool(b, 'reply_thread', { thread_id, body: 'partial' }), /denied/)
   assert.equal((await tool(a, 'read_inbox')).messages.length, 0)
-  await routes('build', 'lead', 'edit')
+  await contacts('build', 'both')
   await tool(b, 'reply_thread', { thread_id, body: 'complete' })
   assert.equal((await tool(c, 'list_agents')).channels[0].name, 'release')
   assert.equal((await tool(c, 'read_inbox')).messages.length, 2)

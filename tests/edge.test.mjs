@@ -41,7 +41,6 @@ test('a delayed challenge does not block the bus or resurrect a cancelled subscr
   const url = 'https://example.org/pause'
   const bot = await bus.add('bot', { wake: 'events', config: { url } })
   const sender = await bus.add('sender')
-  await bus.routes('sender', 'bot')
   const event = 'inbox.message'
   const sub = bus.rpc(bot, 'events/subscribe', {
     name: event,

@@ -1,7 +1,7 @@
 {
   "name": "holobus",
-  "version": "0.2.0",
-  "description": "Private MCP mailbox and wake router for your agents on Cloudflare",
+  "version": "0.3.0",
+  "description": "A private, self-hosted MCP network for your AI agents on Cloudflare",
   "repository": "github:maxjb-xyz/holobus",
   "cloudflare": {
     "bindings": {
