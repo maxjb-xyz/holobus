@@ -65,6 +65,56 @@ export function reveal(label, value, secret = false) {
   return `<div class="reveal"><div class="secret-line">${esc(label)}<span class="input-icon"><input aria-label="${esc(label)}" readonly spellcheck="false" type="${secret ? 'password' : 'text'}" value="${esc(value)}" autocomplete="off">${secret ? tool('Show token', 'eye', 'reveal') : ''}${tool('Copy ' + label, 'copy', 'copy')}</span></div></div>`
 }
 
+export const platformNames = Object.fromEntries(
+  Object.entries(platforms).map(([k, p]) => [k, p.host ? p.name + ' · ' + p.host : p.name]),
+)
+const receivers = {
+  hermes: {
+    label: 'Hermes Agent webhook URL',
+    path: '/webhooks/holobus',
+    key: 'Signing secret',
+    placeholder: 'whsec_…',
+    hint: 'Use the public tunnel URL and Standard Webhooks secret for your Hermes route.',
+  },
+  openclaw: {
+    label: 'OpenClaw hook URL',
+    path: '/hooks/agent',
+    key: 'Hook token',
+    placeholder: 'Dedicated hook token',
+    hint: 'Use the public gateway URL and the token from hooks.token.',
+  },
+  routine: {
+    label: 'Grok Bot routine URL',
+    path: '/your-routine',
+    key: 'Routine key',
+    placeholder: 'Key or Bearer header',
+    hint: 'Ask Grok Bot for a webhook routine, then paste its URL and key.',
+  },
+  standard: {
+    label: 'Grok automation URL',
+    path: '/your-automation',
+    key: 'Signing secret',
+    placeholder: 'whsec_…',
+    hint: 'Use the endpoint and signing secret from your Grok automation.',
+  },
+  custom: {
+    label: 'Webhook URL',
+    path: '/your-hook',
+    key: 'HMAC secret',
+    placeholder: 'Dedicated signing key',
+    hint: 'Use a receiver that supports timestamped HMAC signatures.',
+  },
+}
+export function receiverFields(wake, config, editing = false) {
+  const r = receivers[wake === 'grok' ? config.format : wake]
+  if (!r) return ''
+  const reuse = editing && config.url
+  return `<div class="hook-fields">
+    ${field(r.label, 'url', config.url, `type="url" required spellcheck="false" autocomplete="off" placeholder="https://bot.example${r.path}"`)}
+    ${field(r.key, 'secret', '', `type="password" spellcheck="false" autocomplete="new-password" ${reuse ? '' : 'required'} placeholder="${reuse ? 'Leave blank to keep existing' : r.placeholder}"`)}
+    </div><div class="hook-help"><p class="hint">${r.hint}</p>
+    ${editing ? '' : btn('Use mailbox instead', 'mailbox', '', 'link')}</div>`
+}
 const permissions = {
   directory: ['Directory', 'See contacts and roles'],
   read: ['Read', 'Check this inbox'],

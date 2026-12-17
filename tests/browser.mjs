@@ -2,9 +2,62 @@ import { chromium } from 'playwright-core'
 import { existsSync, mkdirSync } from 'node:fs'
 import { boot, admin } from './runtime.mjs'
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
+import { clients, signIn } from './signup.mjs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+
+// Start with only the MCP URL. Let the SDK discover OAuth, register, generate
+// PKCE, validate metadata, redeem the code and authenticate the MCP connection.
+async function connectFromUrl(site, [client_name, redirect, , id]) {
+  const server = new URL(site + '/mcp')
+  let authorize, registration, tokens, verifier
+  const state = crypto.randomUUID()
+  const authProvider = {
+    redirectUrl: redirect,
+    clientMetadata: {
+      client_name,
+      redirect_uris: [redirect],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+    },
+    state: () => state,
+    clientInformation: () => registration,
+    saveClientInformation(data) {
+      registration = data
+    },
+    tokens: () => tokens,
+    saveTokens(data) {
+      tokens = data
+    },
+    codeVerifier: () => verifier,
+    saveCodeVerifier(value) {
+      verifier = value
+    },
+    redirectToAuthorization(url) {
+      authorize = url
+    },
+  }
+  const transport = new StreamableHTTPClientTransport(server, { authProvider })
+  const info = { name: id, version: '1.0.0' }
+  const pending = new Client(info)
+  await assert.rejects(pending.connect(transport), UnauthorizedError)
+  assert.equal(authorize.origin + authorize.pathname, site + '/oauth/authorize')
+  assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256')
+  const url = new URL('/oauth/consent' + authorize.search, site).href
+  async function finish(callback) {
+    const { searchParams } = new URL(callback)
+    assert.equal(searchParams.get('state'), state)
+    assert.equal(searchParams.get('iss'), site)
+    await transport.finishAuth(searchParams.get('code'))
+    await pending.close()
+    const client = new Client(info)
+    await client.connect(new StreamableHTTPClientTransport(server, { authProvider }))
+    return { client, scope: tokens.scope }
+  }
+  return { authorize: authorize.href, url, finish }
+}
 
 const executablePath = [
   process.env.CHROME_PATH,
@@ -65,13 +118,20 @@ try {
   }
   const login = async () => {
     await page.goto(origin)
-    await page.locator('#login').waitFor()
+    await page.getByText('Manage network', { exact: true }).click()
     await fill('token', admin)
     await click('Open Holobus')
   }
   await page.goto(origin)
-  await page.locator('#login').waitFor()
+  await page.getByLabel('MCP endpoint', { exact: true }).waitFor()
   await shot('login')
+  await click('Copy MCP endpoint')
+  assert.equal(await clipboard(), origin + '/mcp')
+  assert.equal(await page.locator('#login').isVisible(), false)
+  await viewport(360, 740)
+  await shot('login-mobile')
+  await viewport(1280, 820)
+  await page.getByText('Manage network', { exact: true }).click()
   await click('Where do I find it?')
   await box.getByText('Deployed with Cloudflare').waitFor()
   await page.keyboard.press('Escape')
@@ -91,6 +151,8 @@ try {
     await click('Add agent', join)
     await done.waitFor()
   }
+  await page.getByText('Waiting for your first connection').waitFor()
+  await click('Add manually')
   await join.waitFor()
   assert.equal(await join.locator('[name=id]').inputValue(), 'dots')
   assert.equal(await join.locator('#access-summary').textContent(), 'All current and future agents')
@@ -269,7 +331,7 @@ try {
   await fit()
   await click('Close', box)
   assert.equal((await bus.api('state')).threads.find((t) => t.id === message.thread_id).needs_human, 0)
-  await click('Add agent')
+  await click('Add manually')
   await click('Grok Bot', join)
   await shot('grok-mobile')
   await fill('url', 'https://example.org/routine')
@@ -300,7 +362,7 @@ try {
   assert.match(await button('Contacts for analyst').textContent(), /Limited/)
   assert.deepEqual(await peers(grok), ['writer'])
   await assert.rejects(bus.tool(analyst, 'send_message', { to: 'grok', body: 'no' }), /denied/)
-  await click('Add agent')
+  await click('Add manually')
   await click('OpenClaw', join)
   await fill('id', 'claw')
   await fill('url', 'https://example.org')
@@ -349,7 +411,7 @@ try {
   const client_id = await box.getByLabel('Client ID', { exact: true }).inputValue()
   await click('Close', box)
   await click('Lock Holobus')
-  await page.locator('#login').waitFor()
+  await page.getByText('Manage network', { exact: true }).waitFor()
   const params = new URLSearchParams({
     client_id,
     redirect_uri: 'https://example.org/cb',
@@ -360,15 +422,19 @@ try {
   await page.goto(origin + '/oauth/authorize?' + params)
   await page.locator('#consent').waitFor()
   assert.deepEqual(
-    await page.locator('#consent input:checked').evaluateAll((list) => list.map((x) => x.value)),
-    ['directory', 'read'],
+    await page
+      .locator('#consent input[name=scopes]:checked')
+      .evaluateAll((list) => list.map((x) => x.value)),
+    ['directory', 'read', 'send', 'ack'],
   )
   await shot('consent')
-  await page.locator('#consent input[value=send]').check()
+  await page.locator('#consent input[value=ack]').uncheck()
   await fill('agent', 'solo')
   await fill('token', admin)
   await page.route('https://example.org/cb*', (route) => route.fulfill({ status: 200, body: 'OK' }))
-  await click('Authorize')
+  await click('Connect')
+  await page.locator('[name=identity]').selectOption('solo')
+  await click('Reconnect')
   await page.waitForURL('https://example.org/cb*')
   assert.equal(
     (await bus.db.prepare("SELECT scopes FROM credentials WHERE kind='code'").first()).scopes,
@@ -376,7 +442,7 @@ try {
   )
   // Independent registrations and real PKCE grants can exchange mail with no owner page.
   await login()
-  await click('Add agent')
+  await click('Add manually')
   await add('Dots', 'author', 'Editing release notes')
   await done.getByText(/Dots to monitor inbox.message/).waitFor()
   const authorNode = (await bus.api('state')).agents.find((a) => a.id === 'author')
@@ -387,23 +453,11 @@ try {
   assert.equal(await done.locator('input[type=password]').count(), 0)
   const oauthClient = async (id, redirect_uri = 'https://example.org/cb') => {
     const resource = origin + '/mcp'
-    const registration = await fetch(origin + '/oauth/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ redirect_uris: [redirect_uri], client_name: id }),
-    })
-    assert.equal(registration.status, 201)
-    const { client_id } = await registration.json()
-    const code_verifier = randomBytes(32).toString('base64url')
-    const params = new URLSearchParams({
-      resource,
-      client_id,
-      redirect_uri,
-      response_type: 'code',
-      code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
-      code_challenge_method: 'S256',
-    })
-    await page.goto(origin + '/oauth/authorize?' + params)
+    const flow = await signIn(origin, [id, redirect_uri])
+    await page.goto(flow.authorize)
+    await page.locator('#consent').waitFor()
+    if (!(await page.locator('input[name=agent]').isVisible()))
+      await page.getByText('Customize connection').click()
     await fill('agent', id)
     if (redirect_uri.startsWith('http:')) {
       await page.getByText(/return the code to a local app/).waitFor()
@@ -412,23 +466,12 @@ try {
     for (const scope of ['send', 'ack'])
       await page.locator('#consent input[value=' + scope + ']').check()
     await fill('token', admin)
-    await click('Authorize')
+    await click('Connect')
+    await page.locator('[name=identity]').selectOption(id)
+    await click('Reconnect')
     await page.waitForURL(redirect_uri + '*')
-    const code = new URL(page.url()).searchParams.get('code')
-    const response = await fetch(origin + '/oauth/token', {
-      method: 'POST',
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        resource,
-        client_id,
-        redirect_uri,
-        code,
-        code_verifier,
-      }),
-    })
-    assert.equal(response.status, 200)
-    const grant = await response.json()
-    assert.equal(grant.scope, 'directory read send ack')
+    const grant = await flow.exchange(page.url())
+    assert.equal(grant.scope, 'directory read send ack' + (id === 'author' ? ' events' : ''))
     const client = new Client({ name: id, version: '1.0.0' })
     await client.connect(
       new StreamableHTTPClientTransport(new URL(resource), {
@@ -473,9 +516,123 @@ try {
   } finally {
     await Promise.all([author.close(), research.close()])
   }
+  // A fresh Worker. No pre-created agents and no owner dashboard visit.
+  const fresh = await boot()
+  try {
+    const site = (await fresh.mf.ready).origin
+    const appNames = ['Dots', 'Duet', 'Grok Bot', 'Hermes Agent', 'OpenClaw']
+    await page.route('**/*', (route) => {
+      const req = route.request()
+      const url = new URL(req.url())
+      if (url.origin === site) return route.continue()
+      assert.ok(clients.some(([, callback]) => url.origin + url.pathname === callback))
+      assert.equal(req.method(), 'GET')
+      assert.ok(!req.headers().authorization)
+      assert.ok(!req.headers().referer)
+      assert.ok(!req.url().includes(admin))
+      return route.fulfill({ contentType: 'text/plain', body: 'Signed in' })
+    })
+    for (const [i, profile] of clients.entries()) {
+      const [, callback, platform, id] = profile
+      const flow = await connectFromUrl(site, profile)
+      await page.goto(flow.authorize)
+      await page.getByRole('heading', { name: 'Connect ' + appNames[i], exact: true }).waitFor()
+      assert.equal(await page.locator('#customize').evaluate((e) => e.open), false)
+      assert.equal(await page.locator('[name=agent]').inputValue(), id)
+      assert.equal(await page.locator('[name=platform]').inputValue(), platform)
+      assert.equal((await fresh.api('state')).agents.length, i)
+      if (i === 0) {
+        await viewport(390, 844)
+        await shot('connect-mobile')
+        await click('Switch to light mode')
+        await viewport(320, 700)
+        await shot('connect-small')
+        await click('Switch to dark mode')
+        await viewport(1280, 820)
+        await shot('connect')
+        await click('Cancel')
+        await page.waitForURL(site + '/')
+        assert.equal((await fresh.api('state')).agents.length, 0)
+        await page.goto(flow.authorize)
+      }
+      if (i === 2) {
+        await shot('connect-grok')
+        await page.getByText('Customize connection').click()
+        await page.getByLabel('Use a Grok Bot routine').check()
+        await fill('url', 'https://example.org/unused')
+        await fill('secret', 'do-not-transfer-this-secret')
+        await page.selectOption('[name=platform]', 'hermes')
+        assert.equal(await page.locator('[name=secret]').count(), 0)
+        await page.getByLabel('Use a Hermes webhook').check()
+        assert.equal(await page.locator('[name=secret]').inputValue(), '')
+        await page.selectOption('[name=platform]', 'grok')
+        await page.getByText('Customize connection').click()
+        assert.deepEqual(errors, [])
+        await fill('token', 'wrong')
+        const denial = page.waitForResponse(
+          (r) => r.url() === flow.url && r.request().method() === 'POST',
+        )
+        await click('Connect')
+        assert.equal((await denial).status(), 401)
+        await page.getByText(/token was not accepted/).waitFor()
+        if (errors.length) assert.match(errors.pop(), /401 .*Unauthorized/)
+        assert.equal((await fresh.api('state')).agents.length, i)
+      }
+      await fill('token', admin)
+      await click('Connect')
+      await page.waitForURL(callback + '*')
+      const { client, scope } = await flow.finish(page.url())
+      assert.equal(scope, 'directory read send ack' + (i === 0 ? ' events' : ''))
+      try {
+        const list = await call(client, 'list_agents')
+        assert.equal(list.self, id)
+        assert.equal(list.agents.length, i + 1)
+      } finally {
+        await client.close()
+      }
+    }
+    const retry = await signIn(site, clients[1])
+    await page.goto(retry.authorize)
+    await fill('token', admin)
+    await click('Connect')
+    await page.getByRole('button', { name: 'Reconnect', exact: true }).waitFor()
+    assert.equal(await page.locator('[name=token]').isVisible(), false)
+    assert.equal(await page.locator('[name=identity]').inputValue(), 'duet')
+    await shot('reconnect')
+    await page.selectOption('[name=identity]', '+')
+    assert.equal(await page.locator('[name=agent]').inputValue(), 'duet-2')
+    await fill('ask_when', 'Editing a manuscript')
+    await click('Create and connect')
+    await page.waitForURL(clients[1][1] + '*')
+    await retry.exchange(page.url())
+    const state = await fresh.api('state')
+    assert.equal(state.agents.length, 6)
+    assert.equal(state.agents.find((a) => a.id === 'duet-2').ask_when, 'Editing a manuscript')
+    const routine = await signIn(site, clients[2])
+    await page.goto(routine.authorize)
+    await page.getByText('Customize connection').click()
+    await page.getByLabel('Use a Grok Bot routine').check()
+    const url = 'https://example.org/second-routine'
+    await fill('url', url)
+    await fill('secret', 'dedicated-routine-secret')
+    await fill('token', admin)
+    await click('Connect')
+    await page.getByRole('button', { name: 'Reconnect', exact: true }).waitFor()
+    assert.equal(await page.locator('[name=url]').isVisible(), false)
+    await page.selectOption('[name=identity]', '+')
+    assert.equal(await page.locator('[name=url]').inputValue(), url)
+    await click('Create and connect')
+    await page.waitForURL(clients[2][1] + '*')
+    await routine.exchange(page.url())
+    const bots = (await fresh.api('state')).agents
+    assert.equal(bots.find((a) => a.id === 'grok-bot').wake, 'mailbox')
+    assert.deepEqual(bots.find((a) => a.id === 'grok-bot-2').config, { url, format: 'routine' })
+  } finally {
+    await fresh.close()
+  }
   assert.deepEqual(errors, [])
   console.log(
-    'Browser passed · network joins, scoped configs, closed-tab delivery, mobile, themes, contacts, activity, OAuth, lock',
+    'Browser passed · five bot-first OAuth connections, reconnect, separate inboxes, network joins, scoped configs, closed-tab delivery, mobile, themes, contacts, activity, OAuth, lock',
   )
 } catch (e) {
   console.error(errors)

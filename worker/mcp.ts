@@ -119,7 +119,7 @@ export async function mcp(req: Request, router: Router, changed: () => void, ser
     }
     if (method.startsWith('events/')) {
       check(supported, 'Events unavailable', 403, -32024)
-      const data = await events(db, agent!, method, p, write)
+      const data = await events(db, agent!, method, p, write, who.family)
       if (method !== 'events/list') changed()
       return result(data)
     }

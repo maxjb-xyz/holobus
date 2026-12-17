@@ -13,7 +13,8 @@ import {
 } from './core.ts'
 import { envelope, Router } from './tools.ts'
 import { configure, queue } from './wake.ts'
-import { connectorFor, platforms, recommended, tokenScopes, wakeDefaults } from '../dashboard/presets.js'
+import { tokenScopes } from '../dashboard/presets.js'
+import { platform, stageAgent } from './agents.ts'
 
 export async function snapshot(router: Router) {
   const db = router.db
@@ -48,9 +49,9 @@ export async function snapshot(router: Router) {
     version,
     agents: await Promise.all(
       agents.results.map(async ({ contact_default, ...row }: Row) => {
-        const { secret, ...config } = await db.config({ id: row.id, config: row.config })
+        const { secret, eventGrant, ...config } = await db.config({ id: row.id, config: row.config })
         const contacts = { default: contact_default, rules: exceptions.get(row.id) ?? [] }
-        return { ...row, config, contacts }
+        return { ...row, config, contacts, ...(eventGrant ? { linkPending: true } : {}) }
       }),
     ),
     threads: threads.results.map((t: Row) => ({ ...t, members: JSON.parse(t.members) })),
@@ -62,19 +63,6 @@ export async function snapshot(router: Router) {
 }
 
 type Database = Router['db']
-
-function platform(p: Row, current?: Agent) {
-  const value = p.platform ?? current?.platform
-  if (value === undefined) {
-    // Inferred names affect the display icon only. Presets are opt-in on the CLI.
-    if (p.wake === 'mailbox') return connectorFor(p.id) ?? 'mcp'
-    if (['grok', 'hermes', 'openclaw'].includes(p.wake)) return p.wake
-    if (p.wake === 'events' && p.config?.profile === 'chatgpt') return 'chatgpt'
-    return 'mcp'
-  }
-  check(typeof value === 'string' && Object.hasOwn(platforms, value), 'Unknown platform')
-  return value
-}
 
 async function issueToken(db: Database, stmts: D1PreparedStatement[], id: string, requested: string) {
   const token = 'hb_' + random()
@@ -91,33 +79,7 @@ async function issueToken(db: Database, stmts: D1PreparedStatement[], id: string
 }
 
 async function create(db: Database, stmts: D1PreparedStatement[], p: Row, now: number) {
-  const id = name(p.id)
-  check(!(await db.one('SELECT id FROM agents WHERE id=?', id)), 'Name already registered', 409)
-  const app = platform(p)
-  const preset = p.platform ? recommended(app) : undefined
-  const wake = p.wake ?? preset?.wake ?? 'mailbox'
-  const configInput: Row = { ...(preset ? wakeDefaults(app, wake) : {}), ...p.config }
-  if (
-    wake === 'grok' &&
-    !p.config?.format &&
-    typeof configInput.secret === 'string' &&
-    configInput.secret.startsWith('whsec_')
-  )
-    configInput.format = 'standard'
-  const config = await db.seal('agents.config', id, JSON.stringify(configure(wake, configInput)))
-  stmts.push(
-    db.sql(
-      'INSERT INTO agents(id,role,ask_when,wake,config,created,platform) VALUES(?,?,?,?,?,?,?)',
-      id,
-      p.role ? str(p.role, 200) : '',
-      p.ask_when ? str(p.ask_when, 600) : '',
-      wake,
-      config,
-      now,
-      app,
-    ),
-    db.audit('owner', 'add', id),
-  )
+  const { id, wake, preset } = await stageAgent(db, stmts, p, now)
   if (p.contacts !== undefined) stmts.push(...(await contactChanges(db, id, p.contacts)))
   const bearer = p.static ?? preset?.auth !== 'oauth'
   const requested = p.scopes ?? (preset ? tokenScopes(wake) : scopes.join(' '))
@@ -268,13 +230,14 @@ export async function manage(router: Router, action: string, p: Row) {
   }
   if (action === 'client') {
     const id = 'client_' + random(),
-      redirect = redirectURI(p.redirect),
+      label = str(p.label, 100),
+      redirect = redirectURI(p.redirect, label),
       secret = p.confidential ? random() : null
     await db.batch([
       db.sql(
         'INSERT INTO clients VALUES(?,?,?,?)',
         id,
-        str(p.label, 100),
+        label,
         JSON.stringify([redirect]),
         secret ? await digest(secret) : null,
       ),
@@ -339,9 +302,19 @@ export async function manage(router: Router, action: string, p: Row) {
   } else if (action === 'edit') {
     const wake = p.wake || 'mailbox'
     const previous = await db.open('agents.config', id, existing.config)
-    const config = JSON.stringify(
-      configure(wake, p.config || {}, existing.wake === wake ? JSON.parse(previous) : {}),
+    const current = existing.wake === wake ? JSON.parse(previous) : {}
+    const next = configure(wake, p.config || {}, current)
+    // A profile edit alone must not reset an owner's pending Dots approval.
+    // The grant fingerprint can only come from the sealed record.
+    if (
+      current.eventGrant &&
+      p.linkPending !== false &&
+      platform(p, existing) === 'chatgpt' &&
+      next.profile === 'chatgpt' &&
+      !next.urls.length
     )
+      next.eventGrant = current.eventGrant
+    const config = JSON.stringify(next)
     const sealed = previous === config ? existing.config : await db.seal('agents.config', id, config)
     if (config !== previous || wake !== existing.wake) clearWakes()
     stmts.push(

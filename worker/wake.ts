@@ -275,7 +275,14 @@ async function post(
   })
 }
 
-export async function events(db: ProtectedStore, agent: Agent, method: string, p: Row, write: Write) {
+export async function events(
+  db: ProtectedStore,
+  agent: Agent,
+  method: string,
+  p: Row,
+  write: Write,
+  family?: string,
+) {
   check(agent.wake === 'events', 'Enable Events for this connection', 403)
   if (method === 'events/list') return { resultType: 'complete', events: [descriptor] }
   check(
@@ -300,7 +307,20 @@ export async function events(db: ProtectedStore, agent: Agent, method: string, p
       check(current?.config === agent.config, 'Connection changed, retry subscription', 403, -32024)
       return task()
     })
-  if (method === 'events/subscribe' && !config.urls?.includes(url.href)) {
+  // A fresh Dots connection may register one first-party destination if the
+  // owner approved it. Only the original OAuth grant can perform this step.
+  // The rest of the checks (public DNS, signature challenge, no redirects,
+  // rate limit and revalidation under the writer lock) are unchanged.
+  const link =
+    method === 'events/subscribe' &&
+    agent.platform === 'chatgpt' &&
+    config.profile === 'chatgpt' &&
+    !config.urls?.length &&
+    config.eventGrant &&
+    family &&
+    ['chatgpt.com', 'api.openai.com'].includes(url.hostname) &&
+    config.eventGrant === (await digest(family))
+  if (method === 'events/subscribe' && !link && !config.urls?.includes(url.href)) {
     return mutate(async () => {
       // Never log callback paths, query parameters or signing keys. Only the owner
       // can inspect the proposed destination and approve it out of band.
@@ -407,7 +427,21 @@ export async function events(db: ProtectedStore, agent: Agent, method: string, p
     )
     check(active!.n < 4, 'Too many subscriptions', 429)
     const expires = Date.now() + ttl
+    const pin = []
+    if (link) {
+      const locked = configure('events', { profile: config.profile, urls: [url.href] })
+      pin.push(
+        db.sql(
+          'UPDATE agents SET config=? WHERE id=?',
+          await db.seal('agents.config', agent.id, JSON.stringify(locked)),
+          agent.id,
+        ),
+        db.sql('DELETE FROM callback_requests WHERE agent=?', agent.id),
+        db.audit(agent.id, 'events.link', url.hostname),
+      )
+    }
     await db.batch([
+      ...pin,
       db.sql('DELETE FROM subscriptions WHERE expires<=?', Date.now()),
       db.sql(
         'INSERT OR REPLACE INTO subscriptions(id,agent,url,secret,expires) VALUES(?,?,?,?,?)',

@@ -23,6 +23,7 @@ test('packaged CLI scaffold, agent commands and official MCP SDK interoperate', 
     })
     return stdout
   }
+  assert.equal((await cli('url')).trim(), origin + '/mcp')
   const file = (f) => join(cwd, '.holobus', f)
   await cli('init', '--scaffold', '--name', 'holobus-ci')
   assert.match(readFileSync(file('wrangler.toml'), 'utf8'), /database_name = "holobus-ci"/)

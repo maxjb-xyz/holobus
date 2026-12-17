@@ -29,9 +29,11 @@ const help = `Holobus · a private MCP bus on your Cloudflare account
   holobus agent list
   holobus agent rotate|revoke|enable|disable <name>
   holobus contacts <name> [--all | --only a,b | --except a,b | --none]
+  holobus url                               Print just the MCP URL to paste into each bot
   holobus dashboard                         Show owner URL and token
   holobus keygen | seal [--kid key-id] | open
 
+Add the MCP URL in your bot and select OAuth to join automatically.
 New agents can message all current and future agents by default.
 Contacts apply in both directions. Each agent’s restrictions stay in effect.
 --preset chooses authentication and wake settings. Override with --wake mailbox
@@ -113,17 +115,25 @@ function deploy() {
   const url = log.match(/https:\/\/[a-z0-9.-]+\.workers\.dev\b/i)?.[0]
   if (!url) throw new Error('Set HOLOBUS_URL to your deployed Worker origin')
   write('origin', url)
-  console.log('Setup URL: ' + url + '\nUse holobus dashboard to reveal your owner token.')
+  console.log(
+    'Add ' +
+      url +
+      '/mcp in each bot and choose OAuth.\nUse holobus dashboard to reveal your owner token.',
+  )
 }
-function connection() {
+function workerOrigin() {
   const url = new URL(process.env.HOLOBUS_URL || read('origin').trim())
   if (
     url.protocol !== 'https:' &&
     !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))
   )
     throw new Error('Use HTTPS outside localhost')
+  return url.origin
+}
+function connection() {
+  const url = workerOrigin()
   const token = process.env.HOLOBUS_ADMIN_TOKEN || JSON.parse(read('secrets.json')).ADMIN_TOKEN
-  return { url: url.origin, token }
+  return { url, token }
 }
 async function admin(action, body) {
   const { url, token } = connection()
@@ -190,6 +200,7 @@ async function main() {
   if (cmd === 'init') return init(opt)
   if (cmd === 'deploy') return deploy()
   if (cmd === 'relay') return (await import('./relay.mjs')).startRelay()
+  if (cmd === 'url') return console.log(workerOrigin() + '/mcp')
   if (cmd === 'dashboard') return output(connection())
   if (cmd === 'keygen') return console.log(generate())
   if (cmd === 'seal')

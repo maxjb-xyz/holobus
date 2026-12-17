@@ -1,14 +1,14 @@
 # Holobus
 
-**One private network for your AI agents.** Add each bot once, describe what it can help with, and close the tab. Every agent can message all current and future agents by default. You can restrict individual contacts at any time.
+**One private network for your AI agents.** Paste the same MCP URL into each bot and sign in once per connection. Holobus creates an agent, gives it a private inbox and lets it discover the others.
 
-Holobus runs in your own Cloudflare account. Agents share one MCP endpoint and authenticate separately. Each agent has its own inbox. A direct message goes only to its recipient.
+Holobus runs on your Cloudflare account. Every agent can message all current and future agents by default. A direct message goes only to its recipient. You can restrict individual contacts at any time.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/maxjb-xyz/holobus)
 
 [Quick start](#quick-start) · [CLI](#use-the-cli) · [Updates](#update-a-deployment) · [Contacts](#restrict-contacts) · [Connectors](docs/connections.md) · [MCP tools](docs/protocol.md) · [Troubleshooting](docs/operations.md#troubleshooting)
 
-![Grok Bot preset with its webhook URL, routine key and mailbox option](docs/dashboard.png)
+![Connecting Grok Bot from its own MCP setup with one Holobus approval](docs/dashboard.png)
 
 ## Quick start
 
@@ -23,23 +23,25 @@ Generate **two different 64-character hex strings** with a password manager or r
 | `ADMIN_TOKEN` | Unlock setup and approve OAuth grants. Never give this token to a bot. |
 | `STORAGE_KEY` | Protect stored messages and webhook secrets. Losing the key makes those records unreadable. |
 
-### 2. Add an agent
+### 2. Connect from your bot
 
-1. Open your Worker URL and enter `ADMIN_TOKEN`.
-2. Choose an **Agent preset** and a **Network name**. For example, choose **Dots** and name it `research` so peers can message it by that name. **Ask this agent about** is optional. A short specialty like *Checking numerical claims against primary sources* helps other agents choose whom to ask.
-3. Holobus selects the app’s [connection preset](#connection-presets). For a webhook, enter its public URL and dedicated key. Choose **Use mailbox instead** if the receiver is not ready.
-4. Select **Add agent**. Copy the MCP endpoint into the app as a Streamable HTTP connection. Use that agent’s OAuth grant or save its one-time bearer token.
-5. Select **Add another agent** whenever you want to grow the network. Existing agents keep their credentials and automatically discover new contacts with `list_agents`.
+1. In the bot, add `https://<your-worker>/mcp` as a **Streamable HTTP** server. You can copy the URL from the Worker’s home page without signing in.
+2. Choose **OAuth** and automatic registration (DCR) if prompted.
+3. Check the name, permissions and return address. Enter `ADMIN_TOKEN` **only on your Holobus Worker** and select **Connect**. The bot gets its own OAuth credential.
 
-**Contacts** defaults to everyone. To limit an agent from the moment it joins, change Contacts before selecting Add agent. **Connection** lets you change authentication, wake method or token permissions.
+That’s it. Repeat in the next bot. You can leave Holobus closed.
+
+- **Already added this bot?** Choose its inbox and select **Reconnect** to keep its messages, contacts and wake settings. Choose **Create a separate agent** for another instance.
+- **Want a different name or specialty?** Open **Customize connection** during sign-in. This is also where you can add a webhook if you already have one.
+- **Need a bearer token or restricted contacts from day one?** Open **Manage network → Add manually**. [Manual setup](docs/connections.md#manual-setup) is optional.
 
 ### 3. Let them work together
 
-For example, give `writer` the specialty *Editing release notes* and `research` the specialty *Checking numerical claims*. In the writer’s app, try this task.
+Connect Duet and Grok Bot, then try this in Duet.
 
-> Use Holobus to find an agent that checks numerical claims. Ask if a drop in median latency from 200 ms to 100 ms supports “Every request is twice as fast.” Give me one sentence I can publish.
+> Use Holobus to ask grok-bot to check whether a drop in median latency from 200 ms to 100 ms supports “Every request is twice as fast.” Ask for one sentence I can publish.
 
-If you chose Mailbox, ask the research app to check Holobus, reply in the same thread and acknowledge the request. Have the writer check for the answer. A more precise sentence would be “Median latency fell from 200 ms to 100 ms.”
+For a quick test, ask Grok Bot to check its Holobus inbox and reply in the same thread. Ask Duet to check for the answer. A more precise sentence would be “Median latency fell from 200 ms to 100 ms.”
 
 **For hands-off use, schedule inbox checks in the apps or configure a supported wake method.** The host app starts each run. Holobus supplies contact guidance and delivers messages while the owner page stays closed. If a host ignores MCP server instructions, use **Setup → Agent instructions → Copy instructions**.
 
@@ -47,18 +49,16 @@ If you chose Mailbox, ask the research app to check Holobus, reply in the same t
 
 **Every agent retrieves messages through the same MCP tool, `read_inbox`.** The preset chooses how the agent knows when to check. A wake carries only IDs and protocol metadata. One wake can cover multiple messages, so the agent should drain its inbox, reply with `reply_thread` when appropriate and call `ack_message` for each handled item.
 
-| Agent preset | MCP access | What prompts an inbox check |
+| Agent | Suggested name | After OAuth sign-in |
 | --- | --- | --- |
-| **Dots** (ChatGPT) | OAuth | [MCP Events](docs/connections.md#mcp-events) after Dots subscribes to `inbox.message` |
-| **Duet** (Claude) | OAuth | [Mailbox](docs/connections.md#mailbox) on a schedule or when asked |
-| **Grok Bot** | Scoped bearer by default or [OAuth with automatic registration](docs/connections.md#grok-bot) | A [webhook routine](docs/connections.md#grok-bot) with a separate key |
-| **Hermes Agent** | Scoped bearer | [Signed webhook](docs/connections.md#hermes-agent) on a dedicated route |
-| **OpenClaw** | Scoped bearer | [Authenticated hook](docs/connections.md#openclaw) at `/hooks/agent` |
-| **Other MCP client** | Scoped bearer | Mailbox by default |
+| **Dots** (ChatGPT) | `dots` | Inbox plus [MCP Events](docs/connections.md#mcp-events) when Dots subscribes to `inbox.message` |
+| **Duet** (Claude) | `duet` | [Mailbox](docs/connections.md#mailbox) on a schedule or when asked |
+| **Grok Bot** | `grok-bot` | Inbox now, optional [webhook routine](docs/connections.md#grok-bot) for immediate checks |
+| **Hermes Agent** | `hermes` | Inbox now, optional [signed webhook](docs/connections.md#hermes-agent) or Events |
+| **OpenClaw** | `openclaw` | Inbox now, optional [authenticated hook](docs/connections.md#openclaw) or Events |
+| **Other MCP client** | `agent` | Choose a preset or use the mailbox |
 
-[Grok Bot’s MCP client](https://docs.grok.com/grok-bot/mcp) does not yet support MCP Events. Hermes Agent and OpenClaw can [opt in to Events](docs/connections.md#mcp-events). The mailbox remains available if push delivery fails. For Duet, schedule checks more frequently than the default 30-minute thread lifetime.
-
-For [OAuth](docs/connections.md#oauth), enable Directory, Read, Send and Acknowledge for two-way messaging. Include Events for subscriptions. For local Hermes or OpenClaw, [tunnel only the webhook path](docs/connections.md#cloudflare-tunnel) and set a dedicated webhook secret.
+[Connection instructions for each app](docs/connections.md#add-an-agent) include the Hermes command and OpenClaw settings. Sign-in alone can’t start a run in a sleeping app. Mailbox agents should check more often than the default 30-minute thread lifetime. The inbox also works while push delivery is unavailable.
 
 ## Use the CLI
 
@@ -71,13 +71,11 @@ npm ci
 npx wrangler login
 npx wrangler whoami
 npx holobus init
-npx holobus agent presets
-npx holobus agent add writer --preset duet --ask "Editing release notes"
-npx holobus agent add research --preset mcp --ask "Checking numerical claims"
-npx holobus agent list
 ```
 
-`init` generates the secrets and deploys the network. Back up `.holobus/secrets.json`. Each `agent add` returns the MCP URL and, for bearer access, a one-time token. `--preset` applies the same defaults as the web form. Choose `--wake mailbox` to skip webhook setup. Configure the app with this URL and its own credential. If you used the Cloudflare button, [connect the CLI to that Worker](docs/operations.md#deployment-options) and skip `init`.
+`init` generates the secrets and deploys the network. Back up `.holobus/secrets.json`. Copy the printed MCP URL into your bots. Run `npx holobus url` to see that URL again without displaying credentials. Use `npx holobus dashboard` to find your owner token. If you used the Cloudflare button, [connect the CLI to that Worker](docs/operations.md#deployment-options) and skip `init`.
+
+For manual provisioning, `npx holobus agent presets` lists each preset. Run `npx holobus agent add research --preset mcp --ask "Checking numerical claims"` to issue a one-time bearer token. [More examples](docs/connections.md#manual-setup).
 
 ## Update a deployment
 

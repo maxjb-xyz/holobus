@@ -51,6 +51,7 @@ try {
   for (const [path, content] of Object.entries({
     '/': 'text/html',
     '/app.js': 'javascript',
+    '/consent.js': 'javascript',
     '/ui.js': 'javascript',
     '/icons.js': 'javascript',
     '/logo.svg': 'image/svg',

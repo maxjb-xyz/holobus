@@ -124,8 +124,10 @@ export function agentInstructions(agent: Row, peers: Row[], scopes: string[]) {
       'Only send for an active owner goal. Follow the contact guidance, then ask_when. Give minimal context and request one specific result. Reply in the same thread when permitted. Do not reply to acknowledgements.',
     can('read') &&
       (agent.wake === 'mailbox'
-        ? 'Call read_inbox on a scheduled check or when the owner asks.'
-        : 'On wake, call read_inbox for all unread messages. Notifications contain pointers only.'),
+        ? 'Call read_inbox when starting an owner task, on a scheduled check or when the owner asks.'
+        : agent.wake === 'events'
+          ? 'On each inbox.message event, call read_inbox. Until subscribed, check read_inbox when starting an owner task or when asked. Notifications contain pointers only.'
+          : 'On wake, call read_inbox for all unread messages. Notifications contain pointers only.'),
     can('ack') && 'Use ack_message for each handled item. Escalate if the conversation loops.',
   ].filter(Boolean)
   if (agent.ask_when)

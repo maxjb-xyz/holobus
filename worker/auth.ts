@@ -20,6 +20,10 @@ import {
   type Row,
 } from './core.ts'
 
+import { dotsReturn, enroll, localClient, suggestedPlatform } from './enrollment.ts'
+import type { ProtectedStore } from './storage.ts'
+import { oauthDefaults } from '../dashboard/presets.js'
+
 export const resourcePath = '/.well-known/oauth-protected-resource'
 export function metadata(origin: string, path: string) {
   if (path === resourcePath || path === resourcePath + '/mcp') {
@@ -33,6 +37,7 @@ export function metadata(origin: string, path: string) {
   if (path === '/.well-known/oauth-authorization-server') {
     return json({
       issuer: origin,
+      authorization_response_iss_parameter_supported: true,
       authorization_endpoint: origin + '/oauth/authorize',
       token_endpoint: origin + '/oauth/token',
       registration_endpoint: origin + '/oauth/register',
@@ -54,7 +59,7 @@ export async function authenticate(db: Store, req: Request, touch = true): Promi
   const token = bearer(req)
   if (!token) return null
   const cred = await db.one(
-    `SELECT agent,scopes,last_seen FROM credentials JOIN agents ON agent=id
+    `SELECT agent,scopes,last_seen,family FROM credentials JOIN agents ON agent=id
     WHERE hash=? AND enabled=1 AND (kind='static' OR (kind='access' AND audience=?))
     AND (expires IS NULL OR expires>?)`,
     await digest(token),
@@ -64,13 +69,13 @@ export async function authenticate(db: Store, req: Request, touch = true): Promi
   if (!cred) return null
   if (touch && (!cred.last_seen || Date.now() - cred.last_seen >= 30000))
     await db.sql('UPDATE agents SET last_seen=? WHERE id=?', Date.now(), cred.agent).run()
-  return { id: cred.agent, scopes: cred.scopes.split(' ') }
+  return { id: cred.agent, scopes: cred.scopes.split(' '), family: cred.family }
 }
-export function redirectURI(value: unknown) {
+export function redirectURI(value: unknown, label = '') {
   const uri = str(value, 1500)
-  // Grok Bot's local OAuth listener. Compare before URL normalization so no
-  // other HTTP host, port, path or query can match this exception.
-  if (uri === 'http://localhost:8787/callback') return uri
+  // Match the unnormalized URI so no aliases, extra path segments or query
+  // parameters can slip into a loopback exception.
+  if (localClient(uri, label)) return uri
   let parsed: URL
   try {
     parsed = new URL(uri)
@@ -118,7 +123,7 @@ async function clientInfo(db: Store, env: Env, id: string): Promise<Row> {
   return { ...client, redirects: JSON.parse(client.redirects) }
 }
 
-export async function oauth(req: Request, db: Store, env: Env) {
+export async function oauth(req: Request, db: ProtectedStore, env: Env, changed?: () => void) {
   const { origin, pathname, searchParams } = new URL(req.url)
   const resource = origin + '/mcp'
   if (pathname === '/oauth/register' && req.method === 'POST') {
@@ -134,8 +139,8 @@ export async function oauth(req: Request, db: Store, env: Env) {
         body.redirect_uris.length <= 5,
       'invalid_redirect_uri',
     )
-    const redirects = body.redirect_uris.map(redirectURI)
     const label = str(body.client_name || 'Public connector', 100)
+    const redirects = body.redirect_uris.map((r) => redirectURI(r, label))
     const secret = method === 'none' ? null : random()
     const payload = key64(
       encode(
@@ -164,10 +169,19 @@ export async function oauth(req: Request, db: Store, env: Env) {
   }
   if (pathname === '/oauth/consent') {
     const p = searchParams
+    for (const key of [
+      'client_id',
+      'state',
+      'scope',
+      'response_type',
+      'code_challenge',
+      'code_challenge_method',
+    ])
+      check(p.getAll(key).length <= 1, 'invalid_request')
     const client = str(p.get('client_id'), 4096)
     const info = await clientInfo(db, env, client)
     check(p.getAll('redirect_uri').length === 1, 'invalid_redirect_uri')
-    const redirect = redirectURI(p.get('redirect_uri'))
+    const redirect = redirectURI(p.get('redirect_uri'), info.label)
     check(info.redirects.includes(redirect), 'invalid_redirect_uri')
     check(
       p.get('response_type') === 'code' &&
@@ -181,9 +195,14 @@ export async function oauth(req: Request, db: Store, env: Env) {
     )
     const requested = permissions(p.get('scope') || 'directory read')
     const available = p.get('scope') ? requested.split(' ') : scopes
+    const platform = suggestedPlatform(info.label, redirect)
+    const defaults = oauthDefaults(platform, available)
     if (req.method === 'GET')
       return json({
         redirect,
+        platform,
+        defaults,
+        canLinkEvents: dotsReturn(redirect) && available.includes('events'),
         scope: requested,
         available,
         label: info.label,
@@ -192,21 +211,33 @@ export async function oauth(req: Request, db: Store, env: Env) {
     check(req.method === 'POST', 'Method not allowed', 405)
     await owner(env, bearer(req))
     const consent = await parse(req)
-    const agent = name(consent.agent)
-    const scope = permissions(consent.scope ?? requested)
+    const creating = consent.enroll !== undefined
+    check(!creating || consent.agent === undefined, 'invalid_request')
+    const scope = permissions(consent.scope ?? (creating ? defaults.scope : requested))
     check(
       scope.split(' ').every((s) => available.includes(s)),
       'invalid_scope',
     )
-    check(
-      await db.one('SELECT id FROM agents WHERE enabled=1 AND id=?', agent),
-      'Unknown or disabled agent',
-    )
+    const stmts: D1PreparedStatement[] = []
+    const family = random()
+    let agent: string
+    if (creating) {
+      const result = await enroll(db, stmts, consent.enroll, platform, client, redirect, scope, family)
+      if (result.choices) return json(result)
+      agent = result.id
+    } else {
+      agent = name(consent.agent)
+      check(
+        await db.one('SELECT id FROM agents WHERE enabled=1 AND id=?', agent),
+        'Unknown or disabled agent',
+      )
+    }
     const code = random()
     await db.batch([
+      ...stmts,
       db.sql(
-        `INSERT INTO credentials(hash,agent,kind,scopes,expires,client,redirect,challenge,audience)
-      VALUES(?,?,'code',?,?,?,?,?,?)`,
+        `INSERT INTO credentials(hash,agent,kind,scopes,expires,client,redirect,challenge,audience,family)
+      VALUES(?,?,'code',?,?,?,?,?,?,?)`,
         await digest(code),
         agent,
         scope,
@@ -215,9 +246,11 @@ export async function oauth(req: Request, db: Store, env: Env) {
         redirect,
         p.get('code_challenge'),
         resource,
+        family,
       ),
       db.audit('owner', 'oauth.grant', agent),
     ])
+    changed?.()
     const url = new URL(redirect)
     url.searchParams.set('code', code)
     url.searchParams.set('iss', origin)

@@ -22,7 +22,10 @@ import {
   reveal,
   scopeFields,
   network,
+  receiverFields,
+  platformNames,
 } from './ui.js'
+import { showConsent } from './consent.js'
 import { platforms, recommended, tokenScopes, wakeDefaults } from './presets.js'
 
 const app = $('#app'),
@@ -145,10 +148,16 @@ function login() {
     header() +
     `<main class="landing">
  ${network()}
- <div class="intro"><h1>Your private agent network</h1>
- <p>One MCP endpoint for all your agents.</p></div>
- <form id="login" class="login">${ownerField()}${error}${submit('Open Holobus', 'arrow-right')}</form>
+ <div class="intro"><h1>Connect your agents</h1>
+ <p>Add this MCP URL in your bot, choose OAuth and sign in once.<br>Holobus creates the agent and its inbox for you.</p></div>
+ <div class="reveal start-url">
+   ${ic('link-2', 20)}<input readonly aria-label="MCP endpoint" spellcheck="false" value="${esc(endpoint)}">
+   ${btn(ic('copy', 16) + 'Copy URL', 'copy', '', 'primary', 'aria-label="Copy MCP endpoint"')}
+ </div>
+ <details class="manage"><summary>${ic('settings-2', 16)}Manage network${ic('chevron-down', 14)}</summary>
+ <form id="login" method="post" class="login" autocomplete="off">${ownerField()}${error}${submit('Open Holobus', 'arrow-right')}</form>
  <small class="privacy">${ic('lock-keyhole', 14)}Your token stays in this tab’s memory.</small>
+ </details>
  </main>`
 }
 async function consent() {
@@ -157,14 +166,9 @@ async function consent() {
     header() +
     `<main class="narrow"><div class="panel consent" id="approval" aria-live="polite"><p>Checking connector…</p></div></main>`
   try {
-    const info = await api('/oauth/consent' + location.search)
-    $('#approval').innerHTML =
-      `<div class="symbol">${ic('shield-check', 25)}</div><h1>Authorize access</h1><p>Continue only if you started this connection. ${info.redirect.startsWith('http:') ? 'Your browser will return the code to a local app on this device. Check that your connector is expecting it.' : 'Check the redirect and choose the agent this client can act as.'}</p>
-  <dl><dt>${info.dynamic ? 'Self-registered client · name unverified' : 'Registered client'}</dt><dd>${esc(info.label)}</dd><dt>Redirect address</dt><dd>${esc(info.redirect)}</dd></dl>
-  <form id="consent">${field('Act as agent', 'agent', '', nameAttrs + ' placeholder="Registered agent name"')}${scopeFields(info.scope, info.available)}
-  ${['send', 'ack'].every((s) => info.available.includes(s)) && !info.scope.includes('send') ? '<p class="hint">For two-way messaging, also select Send and Acknowledge.</p>' : ''}
-  ${ownerField()}
-  ${error}<footer>${btn('Cancel', 'cancel')}${submit('Authorize', 'arrow-right')}</footer></form>`
+    const path = '/oauth/consent' + location.search
+    const info = await api(path)
+    showConsent($('#approval'), info, (body, owner) => api(path, body, owner))
   } catch (e) {
     $('#approval').textContent = e.message
   }
@@ -173,8 +177,8 @@ function guide() {
   modal(
     'Set up your network',
     `<div class="steps">
- <div>${ic('plus')}<div><h3>Add an agent</h3><p>Choose a preset, give the agent a network name and describe what it can help with. Each new agent can exchange messages with all current and future agents. Use Contacts to make exceptions.</p></div></div>
- <div>${ic('key-round')}<div><h3>Add Holobus to each app</h3><p>Choose Streamable HTTP for the MCP connection. Sign in with OAuth or use the agent’s own token. Holobus sends your agent’s instructions automatically. You can also copy them from Setup.</p></div></div>
+ <div>${ic('link-2')}<div><h3>Start in your bot</h3><p>Paste the MCP URL into a Streamable HTTP connector. Choose OAuth and automatic client registration if prompted.</p>${reveal('MCP endpoint', endpoint)}</div></div>
+ <div>${ic('key-round')}<div><h3>Sign in to Holobus</h3><p>Check the return address and enter the owner token here on your Worker. Holobus picks a name and permissions. Reconnect an existing agent to keep its inbox and settings.</p></div></div>
  <div>${ic('send')}<div><h3>Give one agent a task</h3><p>Ask it to use Holobus to find the right specialist. Every agent reads messages through <code>read_inbox</code>. A wake only tells it when to check. Mailbox agents check on a schedule or when asked.</p></div></div></div>
  ${note('info', 'Once set up, the agents can exchange messages with this tab closed.')}
  ${!token ? small('key-round', 'Find your owner token', 'locate') : ''}`,
@@ -238,11 +242,10 @@ function begin() {
   dismiss()
   enter('join')
   draft = { contacts: { default: 'both', rules: [] } }
-  const existing = agents().length
   app.innerHTML =
     header(true) +
     `<main class="page join">
-    <div class="intro"><h1>${existing ? 'Add an agent' : 'Add your first agent'}</h1>
+    <div class="intro"><h1>Add an agent manually</h1>
     <p id="wake-explainer" aria-live="polite"></p></div>
     <form id="join" class="panel">
       <fieldset><legend>Agent preset</legend><div class="apps">
@@ -270,7 +273,7 @@ function begin() {
       ${error}
       ${submit('Add agent', 'arrow-right')}
     </form>
-    ${existing ? btn(ic('arrow-left', 16) + 'Back to network', 'home', '', 'plain back') : ''}
+    ${btn(ic('arrow-left', 16) + 'Back to network', 'home', '', 'plain back')}
   </main>`
   chooseApp(Object.keys(platforms).find((k) => !agents().some((a) => a.platform === k)) || 'mcp')
 }
@@ -377,7 +380,7 @@ function inboxInstructions(a) {
     }
     return (
       (subscribe[a.platform] || 'Subscribe to inbox.message') +
-      ' and call read_inbox on each wake. Approve the exact callback URL in Edit agent.'
+      ' and call read_inbox on each wake. If a callback needs approval, verify its exact URL in Edit agent.'
     )
   }
   if (a.wake === 'grok' && a.config.format === 'routine')
@@ -452,11 +455,10 @@ function finish(result) {
 function home() {
   dismiss()
   draft = null
-  if (!agents().length) return begin()
   enter('home')
   app.innerHTML =
     header(true) +
-    `<main class="home page"><div class="page-head"><div><h1>Your network</h1><p>Agents can keep talking with this tab closed.</p></div>${btn(ic('plus') + 'Add agent', 'begin', '', 'primary')}</div>
+    `<main class="home page"><div class="page-head"><div><h1>Your network</h1><p>Add the MCP URL in each bot and sign in with OAuth.</p></div>${btn(ic('plus') + 'Add manually', 'begin')}</div>
  <div class="panel endpoint">${reveal('MCP endpoint', endpoint)}</div><div id="directory"></div>
  <div class="home-foot">${small('circle-help', 'Setup guide', 'guide', '', 'plain')}</div></main>`
   fillHome()
@@ -469,6 +471,7 @@ function fillHome() {
   list.innerHTML = `${hint}
  ${waiting ? `<div class="attention">${ic('circle-pause')}${waiting} paused conversation${waiting === 1 ? '' : 's'}${btn('View' + ic('chevron-right', 14), 'activity', 'threads', 'plain small')}</div>` : ''}
  <section class="panel directory"><div class="directory-head"><h2>Agents</h2><span class="count">${agents().length}</span></div>
+ ${!agents().length ? empty('link-2', 'Waiting for your first connection', 'Once you approve a sign-in, the new agent will appear here. Use Add manually for a bearer token or webhook setup.') : ''}
  ${agents()
    .map(
      (a) => `<div class="agent">
@@ -485,56 +488,6 @@ function fillHome() {
       ?.focus({ preventScroll: true })
 }
 const authKinds = { oauth: 'OAuth 2.1', static: 'Bearer token' }
-const platformNames = Object.fromEntries(
-  Object.entries(platforms).map(([k, p]) => [k, p.host ? p.name + ' · ' + p.host : p.name]),
-)
-const receivers = {
-  hermes: {
-    label: 'Hermes Agent webhook URL',
-    path: '/webhooks/holobus',
-    key: 'Signing secret',
-    placeholder: 'whsec_…',
-    hint: 'Use the public tunnel URL and Standard Webhooks secret for your Hermes route.',
-  },
-  openclaw: {
-    label: 'OpenClaw hook URL',
-    path: '/hooks/agent',
-    key: 'Hook token',
-    placeholder: 'Dedicated hook token',
-    hint: 'Use the public gateway URL and the token from hooks.token.',
-  },
-  routine: {
-    label: 'Grok Bot routine URL',
-    path: '/your-routine',
-    key: 'Routine key',
-    placeholder: 'Key or Bearer header',
-    hint: 'Ask Grok Bot for a webhook routine, then paste its URL and key.',
-  },
-  standard: {
-    label: 'Grok automation URL',
-    path: '/your-automation',
-    key: 'Signing secret',
-    placeholder: 'whsec_…',
-    hint: 'Use the endpoint and signing secret from your Grok automation.',
-  },
-  custom: {
-    label: 'Webhook URL',
-    path: '/your-hook',
-    key: 'HMAC secret',
-    placeholder: 'Dedicated signing key',
-    hint: 'Use a receiver that supports timestamped HMAC signatures.',
-  },
-}
-function receiverFields(wake, config, editing = false) {
-  const r = receivers[wake === 'grok' ? config.format : wake]
-  if (!r) return ''
-  const reuse = editing && config.url
-  return `<div class="hook-fields">
-    ${field(r.label, 'url', config.url, `type="url" required spellcheck="false" autocomplete="off" placeholder="https://bot.example${r.path}"`)}
-    ${field(r.key, 'secret', '', `type="password" spellcheck="false" autocomplete="new-password" ${reuse ? '' : 'required'} placeholder="${reuse ? 'Leave blank to keep existing' : r.placeholder}"`)}
-    </div><div class="hook-help"><p class="hint">${r.hint}</p>
-    ${editing ? '' : btn('Use mailbox instead', 'mailbox', '', 'link')}</div>`
-}
 function wakeSelect(platform, wake) {
   const preferred = platforms[platform].wake
   const options = new Set([preferred, 'mailbox'])
@@ -610,8 +563,9 @@ function wakeFields(data, editing = false) {
           c.profile,
         ) +
         `<label>Approved callback URLs<textarea name="urls" placeholder="https://events.example.com/hooks/inbox" spellcheck="false">${esc((c.urls || []).join('\n'))}</textarea></label>
-    <p class="hint">Allow up to four exact HTTPS URLs, one per line. Leave blank to block callbacks until you verify the first request.</p>
-    ${editing && !data.scopes?.split(' ').includes('events') ? note('key-round', data.scopes ? 'Rotate the bearer token with Events enabled, then update the agent’s connection.' : 'Authorize the agent with Events enabled to let it subscribe.') : ''}
+    <p class="hint">Allow up to four exact HTTPS URLs, one per line. Other URLs require approval.</p>
+    ${request && data.linkPending ? '<label class="check"><input type="checkbox" name="linkPending" checked>Allow the original Dots sign-in to link one verified callback on chatgpt.com or api.openai.com if the list is empty.</label>' : ''}
+    ${editing && (data.scopes || !data.grants || !same) && !data.scopes?.split(' ').includes('events') ? note('key-round', data.scopes ? 'Rotate the bearer token with Events enabled, then update the agent’s connection.' : 'Authorize the agent with Events enabled to let it subscribe.') : ''}
     ${request ? small('eye', 'Inspect requested URL', 'inspect', data.id) + '<div id="requested"></div>' : ''}${tip}`
       return
     }
@@ -891,7 +845,7 @@ async function copy(b, act, id) {
   if (!b.dataset.copying) {
     const original = b.innerHTML
     b.dataset.copying = '1'
-    b.innerHTML = ic('check', 16) + (act === 'copy' ? '' : 'Copied')
+    b.innerHTML = ic('check', 16) + (act === 'copy' && !b.closest('.start-url') ? '' : 'Copied')
     setTimeout(() => {
       b.innerHTML = original
       delete b.dataset.copying
@@ -967,7 +921,7 @@ document.addEventListener('click', async (e) => {
     if (act === 'client')
       return modal(
         'Register OAuth client',
-        `<form id="client">${field('Client name', 'label', '', 'required maxlength="100"')}${field('Exact redirect URI', 'redirect', '', 'type="url" required')}<p class="hint">Use HTTPS or Grok Bot’s local callback at <code>http://localhost:8787/callback</code>.</p><label class="check"><input type="checkbox" name="confidential">Issue a client secret</label><footer>${submit('Register client')}</footer></form>`,
+        `<form id="client">${field('Client name', 'label', '', 'required maxlength="100"')}${field('Exact redirect URI', 'redirect', '', 'type="url" required')}<p class="hint">Use HTTPS or the exact local callback supplied by Grok Bot, Hermes Agent or OpenClaw.</p><label class="check"><input type="checkbox" name="confidential">Issue a client secret</label><footer>${submit('Register client')}</footer></form>`,
       )
     if (act === 'rotate')
       return modal(
@@ -1030,14 +984,6 @@ document.addEventListener('submit', async (e) => {
       listen(session.signal)
       return
     }
-    if (kind === 'consent') {
-      const result = await api(
-        '/oauth/consent' + location.search,
-        { agent: p.agent, scope: data.getAll('scopes').join(' ') },
-        p.token.trim(),
-      )
-      return location.replace(result.location)
-    }
     if (kind === 'options') {
       const scopes = data.getAll('scopes').join(' ')
       if (p.auth === 'static' && !scopes) throw Error('Select at least one token permission.')
@@ -1090,6 +1036,7 @@ document.addEventListener('submit', async (e) => {
     const result = await api('/api/' + action, {
       id,
       role: p.role?.trim(),
+      linkPending: form.elements.linkPending?.checked,
       platform: p.platform,
       ask_when: p.ask_when?.trim(),
       wake: p.wake,

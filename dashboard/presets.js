@@ -74,3 +74,14 @@ export function recommended(platform) {
   const { auth, wake } = platforms[platform]
   return { auth, wake, scopes: tokenScopes(wake), config: wakeDefaults(platform, wake) }
 }
+
+// OAuth is initiated by the connector. It can join without a second setup
+// form, a static credential or a public URL for a webhook.
+export function oauthDefaults(platform, available) {
+  const id = platform === 'mcp' ? 'agent' : platforms[platform].preset
+  const wake = platform === 'chatgpt' && available.includes('events') ? 'events' : 'mailbox'
+  const selected = tokenScopes(wake)
+    .split(' ')
+    .filter((key) => available.includes(key))
+  return { id, wake, scope: selected.join(' ') }
+}

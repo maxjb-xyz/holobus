@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { manage, snapshot } from './admin.ts'
 import { authenticate, metadata, oauth } from './auth.ts'
-import { bearer, check, encode, Fault, json, owner, parse, limited, Store, type Env } from './core.ts'
+import { bearer, check, encode, Fault, json, owner, parse, limited, type Env } from './core.ts'
 import { mcp, unauthorized } from './mcp.ts'
 import { Router } from './tools.ts'
 import { ProtectedStore } from './storage.ts'
@@ -16,7 +16,7 @@ export async function dispatch(
 ) {
   const { pathname: path, origin } = new URL(req.url)
   try {
-    if (path.startsWith('/oauth/')) return await oauth(req, router.db, env)
+    if (path.startsWith('/oauth/')) return await oauth(req, router.db, env, changed)
     await owner(env, bearer(req))
     if (path === '/api/state' && req.method === 'GET') return json(await snapshot(router))
     if (path === '/api/live' && req.method === 'GET') return stream()
@@ -44,7 +44,7 @@ async function atEdge(req: Request, env: Env, path: string) {
   const key = 'holobus:' + (req.headers.get('CF-Connecting-IP') || 'unknown')
   const over = async (binding: RateLimit) => !(await binding.limit({ key })).success
   const denied = () => json({ error: 'rate_limit_exceeded' }, 429, { 'Retry-After': '60' })
-  const db = new Store(env.DB)
+  const db = new ProtectedStore(env.DB, env.STORAGE_KEY)
   try {
     const approval = path === '/oauth/consent' && req.method === 'POST'
     if (path === '/mcp') {
@@ -199,6 +199,7 @@ export default {
         '/',
         '/oauth/authorize',
         '/app.js',
+        '/consent.js',
         '/ui.js',
         '/presets.js',
         '/icons.js',

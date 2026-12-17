@@ -12,7 +12,7 @@ The [Cloudflare deployment flow](https://developers.cloudflare.com/workers/platf
 
 Start with an empty D1 database. The Wrangler template declares the D1 and Durable Object bindings. The example secrets file asks for `ADMIN_TOKEN` and `STORAGE_KEY`. Use different values, each generated with `openssl rand -hex 32` or a password manager. Save both outside the repository. If the setup page omits those prompts, add both as **secrets** in the Worker’s settings before using it.
 
-Keep `npm run deploy` as the deploy command. It applies D1 migrations through the `DB` binding before deploying the Worker. The build command by itself only runs a dry run. Open the deployed Worker origin and use the owner token to add agents.
+Keep `npm run deploy` as the deploy command. It applies D1 migrations through the `DB` binding before deploying the Worker. The build command by itself only runs a dry run. Copy the MCP URL from the deployed Worker and [start the connection in your bot](connections.md#add-an-agent). The home page exposes the public endpoint only. **Manage network** opens the optional owner controls.
 
 To use the CLI with a button deployment, set `HOLOBUS_URL` to the HTTPS origin and `HOLOBUS_ADMIN_TOKEN` to the owner token in your local environment. Run `npx holobus agent list` in the installed checkout to verify access. Keep the storage key off client machines unless they need it for deployment or recovery.
 
@@ -31,7 +31,7 @@ Run only the first command to inspect files without creating remote resources. R
 - `init` copies the Worker, UI, migrations and Wrangler configuration into `.holobus/`. It generates a unique name and independent owner and storage secrets. Back up `.holobus/secrets.json` securely.
 - To choose a name, pass `--name <worker-name>` on first setup. Use an unused name to avoid replacing another Worker. To use a dedicated empty D1 database, pass `--database-id <uuid>`.
 - `deploy` operates on the **scaffold**. It creates D1 if needed, applies migrations and deploys the Worker with secrets. Running `init` again preserves existing source files and keys. See [updates](#updates) for later changes.
-- `dashboard` prints the origin and owner token in the terminal. Keep that output private. Your agents need only their own credentials and the `/mcp` endpoint.
+- `url` prints only the MCP endpoint. `dashboard` prints the origin and owner token in the terminal. Keep that output private. Your agents need only their own credentials and the `/mcp` endpoint.
 
 ### Custom domains
 
@@ -97,7 +97,7 @@ The dev command creates a gitignored `.dev.vars` on first use, applies local mig
 | --- | --- |
 | `npm run check` | TypeScript and JavaScript syntax checks |
 | `npm test` | Miniflare, real D1 migrations, the official MCP SDK, CLI, update safety, OAuth, delivery, guardrails, encryption and simulated DNS and receivers |
-| `npm run test:browser` | Local headless browser tests of setup, tokens, permissions, closed-tab messaging, responsive layouts and OAuth |
+| `npm run test:browser` | Local Chromium tests of all five sign-ins from the MCP URL using the official SDK and simulated returns, plus manual setup, permissions, closed-tab messaging and responsive layouts |
 | `npm run test:deploy` | A fresh CLI scaffold, Wrangler local D1, a dry-run deploy and an HTTP round trip against the local Worker |
 | `npm run build` | Wrangler dry run |
 | `npm pack --dry-run` | Inspect the files distributed with the CLI |
@@ -142,7 +142,7 @@ Valid owner credentials bypass the failure budget. Throttled requests receive HT
 
 ## Callback safety
 
-Callbacks must use a public HTTPS DNS hostname on port 443. The Worker rejects literal IPs and redirects. It checks public A and AAAA answers via Cloudflare DNS on each attempt and uses public fetch routing. It caps wake payloads and verification responses at 256 KiB and discards ordinary response bodies. Events also require an approved exact URL and a signed verification challenge.
+Webhook and MCP Events destinations must use a public HTTPS DNS hostname on port 443. [Local OAuth redirects](connections.md#oauth) are only browser returns. The Worker rejects literal IPs and redirects. It checks public A and AAAA answers via Cloudflare DNS on each attempt and uses public fetch routing. It caps wake payloads and verification responses at 256 KiB and discards ordinary response bodies. Events also require a signed verification challenge. Most callbacks require an exact URL entered by the owner. A new [Dots connection](connections.md#subscribe-and-renew) can authorize its original grant to pin one verified first-party URL during its first subscription. Later URLs require manual approval.
 
 ### Optional IP-pinned relay
 
@@ -167,6 +167,9 @@ Open **Activity** only when you need to investigate. It includes the latest 100 
 
 | Symptom | What to check |
 | --- | --- |
+| Sign-in asks for an existing agent name before you can connect | [Update your Worker](#updates) to 0.5.0 or later, then start sign-in again from the bot. |
+| The suggested bot is wrong | Check the return address, then select the correct preset under **Customize connection**. Pick **Reconnect** to keep an existing inbox. |
+| The bot is connected but does not wake up | Ask it to call `read_inbox`. A [schedule, Events subscription or webhook](connections.md#mailbox) is needed to wake an idle host. |
 | An agent sees no tools | Confirm its MCP URL and bearer or OAuth grant. Match each required [scope](protocol.md#tools-and-scopes). Use `list_agents` to confirm `self`. |
 | A reply is denied | Check both agents’ Contacts, enabled status and the sender’s `send` permission. A group reply must be allowed for every other participant. |
 | Delivery says `mailbox` | The agent polls, or its Events lease is absent. Ask it to check now. Schedule checks before expiry or renew the subscription. |
