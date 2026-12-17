@@ -66,6 +66,22 @@ test('Grok header options, Hermes signature and OpenClaw token dialects', async 
   const pointer = { thread_id: 't', message_id: 'm', sender_id: 's' }
   const url = 'https://public.example.org'
   verify(await prepare('grok', configure('grok', { url, secret }), 'msg_grok', pointer, 0))
+  const key = 'dedicated-grok-bot-routine-key'
+  for (const input of [key, 'Bearer ' + key, 'Authorization: Bearer ' + key]) {
+    const routine = configure('grok', { url, secret: input, format: 'routine' })
+    const post = await prepare('grok', routine, 'msg_grok', pointer, 0)
+    assert.equal(post.headers.Authorization, 'Bearer ' + key)
+    assert.equal(post.headers['Idempotency-Key'], 'msg_grok')
+    assert.equal(post.headers['webhook-signature'], undefined)
+    assert.deepEqual(JSON.parse(post.body), pointer)
+    assert.throws(() => configure('grok', { url, format: 'custom' }, routine), /new key/)
+  }
+  assert.throws(() => configure('grok', { url, secret, format: 'routine' }), /automation/)
+  assert.throws(() => configure('grok', { url, secret: 'hb_' + key, format: 'routine' }), /dedicated/)
+  assert.throws(() => configure('grok', { url, secret: key, format: 'standard' }), /whsec_/)
+  assert.throws(() => configure('grok', { url, secret: key, format: 'other' }), /Unknown/)
+  assert.equal(configure('hermes', { url, secret }).url, url + '/webhooks/holobus')
+  assert.equal(configure('hermes', { url: url + '/custom', secret }).url, url + '/custom')
   const grok = await prepare(
     'grok',
     configure('grok', {

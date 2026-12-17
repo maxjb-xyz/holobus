@@ -200,6 +200,7 @@ export default {
         '/oauth/authorize',
         '/app.js',
         '/ui.js',
+        '/presets.js',
         '/icons.js',
         '/style.css',
         '/logo.svg',

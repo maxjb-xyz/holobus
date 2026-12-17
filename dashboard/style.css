@@ -273,13 +273,16 @@ button.icon:hover {
   background: var(--subtle);
   color: var(--ink);
 }
+a.link,
 button.link {
   color: var(--highlight);
+  text-decoration: none;
   padding: 0;
   min-height: 0;
   font-size: 13px;
   font-weight: 480;
 }
+a.link:hover,
 button.link:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -784,6 +787,38 @@ dialog {
   gap: 16px;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
 }
+#receiver:empty,
+form:has([name='format'] option:not([value='custom']):checked) .custom {
+  display: none;
+}
+.hook-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 16px;
+}
+.hook-help {
+  display: flex;
+  align-items: baseline;
+  gap: 8px 16px;
+  margin-top: 10px;
+}
+.hook-help button {
+  flex-shrink: 0;
+  font-size: 13px;
+}
+@media (min-width: 711px) and (max-height: 940px) {
+  .join:has(#receiver:not(:empty)) {
+    padding-block: 6px 24px;
+  }
+  #join:has(#receiver:not(:empty)) {
+    margin-top: 20px;
+    gap: 17px;
+    padding-block: 20px;
+  }
+}
+dialog .hook-fields {
+  grid-template-columns: minmax(0, 1fr);
+}
 .join-settings {
   border: 1px solid var(--line);
   border-radius: 13px;
@@ -1102,8 +1137,7 @@ dialog::backdrop {
 .note.warn svg {
   color: inherit;
 }
-#requested:empty,
-form:has([name='format'] option[value='auto']:checked) .custom {
+#requested:empty {
   display: none;
 }
 .credentials {
@@ -1325,9 +1359,13 @@ article pre {
     height: 36px;
     border-radius: 11px;
   }
-  .identity-fields {
+  .identity-fields,
+  .hook-fields {
     grid-template-columns: minmax(0, 1fr);
     gap: 13px;
+  }
+  .hook-help {
+    flex-wrap: wrap;
   }
   .setting {
     padding: 12px;

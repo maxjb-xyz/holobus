@@ -1,7 +1,19 @@
 import { permissions, redirectURI } from './auth.ts'
-import { check, digest, name, object, random, scopes, str, type Agent, type Row } from './core.ts'
+import {
+  check,
+  digest,
+  name,
+  object,
+  random,
+  scopes,
+  str,
+  version,
+  type Agent,
+  type Row,
+} from './core.ts'
 import { envelope, Router } from './tools.ts'
 import { configure, queue } from './wake.ts'
+import { connectorFor, platforms, recommended, tokenScopes, wakeDefaults } from '../dashboard/presets.js'
 
 export async function snapshot(router: Router) {
   const db = router.db
@@ -33,6 +45,7 @@ export async function snapshot(router: Router) {
     exceptions.get(agent)!.push({ ...rule, review: !!review })
   }
   return {
+    version,
     agents: await Promise.all(
       agents.results.map(async ({ contact_default, ...row }: Row) => {
         const { secret, ...config } = await db.config({ id: row.id, config: row.config })
@@ -51,15 +64,15 @@ export async function snapshot(router: Router) {
 type Database = Router['db']
 
 function platform(p: Row, current?: Agent) {
-  const value =
-    p.platform ??
-    current?.platform ??
-    (['grok', 'hermes', 'openclaw'].includes(p.wake)
-      ? p.wake
-      : p.wake === 'events' && p.config?.profile === 'chatgpt'
-        ? 'chatgpt'
-        : 'mcp')
-  check(['mcp', 'chatgpt', 'claude', 'hermes', 'openclaw', 'grok'].includes(value), 'Unknown platform')
+  const value = p.platform ?? current?.platform
+  if (value === undefined) {
+    // Inferred names affect the display icon only. Presets are opt-in on the CLI.
+    if (p.wake === 'mailbox') return connectorFor(p.id) ?? 'mcp'
+    if (['grok', 'hermes', 'openclaw'].includes(p.wake)) return p.wake
+    if (p.wake === 'events' && p.config?.profile === 'chatgpt') return 'chatgpt'
+    return 'mcp'
+  }
+  check(typeof value === 'string' && Object.hasOwn(platforms, value), 'Unknown platform')
   return value
 }
 
@@ -80,8 +93,18 @@ async function issueToken(db: Database, stmts: D1PreparedStatement[], id: string
 async function create(db: Database, stmts: D1PreparedStatement[], p: Row, now: number) {
   const id = name(p.id)
   check(!(await db.one('SELECT id FROM agents WHERE id=?', id)), 'Name already registered', 409)
-  const wake = p.wake || 'mailbox'
-  const config = await db.seal('agents.config', id, JSON.stringify(configure(wake, p.config || {})))
+  const app = platform(p)
+  const preset = p.platform ? recommended(app) : undefined
+  const wake = p.wake ?? preset?.wake ?? 'mailbox'
+  const configInput: Row = { ...(preset ? wakeDefaults(app, wake) : {}), ...p.config }
+  if (
+    wake === 'grok' &&
+    !p.config?.format &&
+    typeof configInput.secret === 'string' &&
+    configInput.secret.startsWith('whsec_')
+  )
+    configInput.format = 'standard'
+  const config = await db.seal('agents.config', id, JSON.stringify(configure(wake, configInput)))
   stmts.push(
     db.sql(
       'INSERT INTO agents(id,role,ask_when,wake,config,created,platform) VALUES(?,?,?,?,?,?,?)',
@@ -91,13 +114,14 @@ async function create(db: Database, stmts: D1PreparedStatement[], p: Row, now: n
       wake,
       config,
       now,
-      platform(p),
+      app,
     ),
     db.audit('owner', 'add', id),
   )
   if (p.contacts !== undefined) stmts.push(...(await contactChanges(db, id, p.contacts)))
-  const token =
-    p.static === false ? undefined : await issueToken(db, stmts, id, p.scopes ?? scopes.join(' '))
+  const bearer = p.static ?? preset?.auth !== 'oauth'
+  const requested = p.scopes ?? (preset ? tokenScopes(wake) : scopes.join(' '))
+  const token = bearer ? await issueToken(db, stmts, id, requested) : undefined
   return { id, token }
 }
 

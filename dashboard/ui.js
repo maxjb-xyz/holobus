@@ -1,4 +1,5 @@
 import { icons, logos } from './icons.js'
+import { platforms, tokenScopes } from './presets.js'
 
 export const $ = (s) => document.querySelector(s)
 export const esc = (value) =>
@@ -6,32 +7,12 @@ export const esc = (value) =>
     /[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   )
-export const platforms = {
-  chatgpt: { name: 'ChatGPT', logo: 'openai', auth: 'oauth', example: 'Data analysis' },
-  claude: { name: 'Claude', logo: 'claude', auth: 'oauth', example: 'Editing drafts' },
-  hermes: {
-    name: 'Hermes Agent',
-    short: 'Hermes',
-    logo: 'hermesagent',
-    auth: 'static',
-    example: 'Checking sources',
-  },
-  openclaw: { name: 'OpenClaw', logo: 'openclaw', auth: 'static', example: 'Local projects' },
-  grok: { name: 'Grok Bot', short: 'Grok', logo: 'grokbot', auth: 'static', example: 'Latest news' },
-  mcp: {
-    name: 'Other MCP client',
-    short: 'Other MCP',
-    logo: 'mcp',
-    auth: 'static',
-    example: 'Reviewing code',
-  },
-}
 export const wakes = {
   mailbox: 'Mailbox',
   events: 'MCP Events',
   hermes: 'Hermes webhook',
   openclaw: 'OpenClaw hook',
-  grok: 'Grok webhook',
+  grok: 'Grok Bot webhook',
 }
 export const endpoint = location.origin + '/mcp'
 export const mark = '<img src="/logo.svg" width="36" height="36" alt="">'
@@ -92,8 +73,7 @@ const permissions = {
   channels: ['Channels', 'Create group threads'],
   events: ['Events', 'Subscribe to wakes'],
 }
-export const defaultScope = 'directory read send ack'
-export function scopeFields(scope = defaultScope, available = Object.keys(permissions)) {
+export function scopeFields(scope = tokenScopes('mailbox'), available = Object.keys(permissions)) {
   return `<fieldset><legend>Permissions</legend><div class="checks">${available.map((k) => `<label class="check"><input type="checkbox" name="scopes" value="${k}" ${scope.split(' ').includes(k) ? 'checked' : ''}><span>${permissions[k][0]} <small>${permissions[k][1]}</small></span></label>`).join('')}</div></fieldset>`
 }
 

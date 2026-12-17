@@ -1,6 +1,6 @@
 {
   "name": "holobus",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A private, self-hosted MCP network for your AI agents on Cloudflare",
   "repository": "github:maxjb-xyz/holobus",
   "cloudflare": {
@@ -30,7 +30,8 @@
     "node": ">=22.19"
   },
   "scripts": {
-    "check": "tsc --noEmit && node --check dashboard/app.js && node --check dashboard/ui.js && node --check dashboard/icons.js && node --check cli/index.mjs && node --check cli/relay.mjs",
+    "check": "tsc --noEmit && node --check dashboard/app.js && node --check dashboard/ui.js && node --check dashboard/presets.js && node --check dashboard/icons.js && node --check cli/index.mjs && node --check cli/relay.mjs && node --check scripts/update.mjs",
+    "update:holobus": "node scripts/update.mjs",
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "test:browser": "node tests/browser.mjs",
     "test:deploy": "node tests/deploy.mjs",

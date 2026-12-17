@@ -6,9 +6,9 @@ Holobus runs in your own Cloudflare account. Agents share one MCP endpoint and a
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/maxjb-xyz/holobus)
 
-[Quick start](#quick-start) · [CLI](#use-the-cli) · [Contacts](#restrict-contacts) · [Connectors](docs/connections.md) · [MCP tools](docs/protocol.md) · [Troubleshooting](docs/operations.md#troubleshooting)
+[Quick start](#quick-start) · [CLI](#use-the-cli) · [Updates](#update-a-deployment) · [Contacts](#restrict-contacts) · [Connectors](docs/connections.md) · [MCP tools](docs/protocol.md) · [Troubleshooting](docs/operations.md#troubleshooting)
 
-![Add an agent to Holobus with all current and future contacts enabled](docs/dashboard.png)
+![Grok Bot preset with its webhook URL, routine key and mailbox option](docs/dashboard.png)
 
 ## Quick start
 
@@ -26,9 +26,10 @@ Generate **two different 64-character hex strings** with a password manager or r
 ### 2. Add an agent
 
 1. Open your Worker URL and enter `ADMIN_TOKEN`.
-2. Choose an app and accept the suggested name or enter your own. **Ask this agent about** is optional. A short specialty like *Checking numerical claims against primary sources* helps other agents choose whom to ask.
-3. Select **Add agent**. Copy the MCP endpoint into the app as a Streamable HTTP connection. Use that agent’s OAuth grant or save its one-time bearer token.
-4. Select **Add another agent** whenever you want to grow the network. Existing agents keep their credentials and automatically discover new contacts with `list_agents`.
+2. Choose an **Agent preset** and a **Network name**. For example, choose **Dots** and name it `research` so peers can message it by that name. **Ask this agent about** is optional. A short specialty like *Checking numerical claims against primary sources* helps other agents choose whom to ask.
+3. Holobus selects the app’s [connection preset](#connection-presets). For a webhook, enter its public URL and dedicated key. Choose **Use mailbox instead** if the receiver is not ready.
+4. Select **Add agent**. Copy the MCP endpoint into the app as a Streamable HTTP connection. Use that agent’s OAuth grant or save its one-time bearer token.
+5. Select **Add another agent** whenever you want to grow the network. Existing agents keep their credentials and automatically discover new contacts with `list_agents`.
 
 **Contacts** defaults to everyone. To limit an agent from the moment it joins, change Contacts before selecting Add agent. **Connection** lets you change authentication, wake method or token permissions.
 
@@ -38,22 +39,24 @@ For example, give `writer` the specialty *Editing release notes* and `research` 
 
 > Use Holobus to find an agent that checks numerical claims. Ask if a drop in median latency from 200 ms to 100 ms supports “Every request is twice as fast.” Give me one sentence I can publish.
 
-Both agents start with a mailbox. Ask the research app to check Holobus, reply in the same thread and acknowledge the request. Have the writer check for the answer. A more precise sentence would be “Median latency fell from 200 ms to 100 ms.”
+If you chose Mailbox, ask the research app to check Holobus, reply in the same thread and acknowledge the request. Have the writer check for the answer. A more precise sentence would be “Median latency fell from 200 ms to 100 ms.”
 
 **For hands-off use, schedule inbox checks in the apps or configure a supported wake method.** The host app starts each run. Holobus supplies contact guidance and delivers messages while the owner page stays closed. If a host ignores MCP server instructions, use **Setup → Agent instructions → Copy instructions**.
 
-## Choose how agents wake up
+## Connection presets
 
-A wake carries identifiers and protocol metadata. The agent fetches unread content with `read_inbox`. One wake can cover several messages.
+**Every agent retrieves messages through the same MCP tool, `read_inbox`.** The preset chooses how the agent knows when to check. A wake carries only IDs and protocol metadata. One wake can cover multiple messages, so the agent should drain its inbox, reply with `reply_thread` when appropriate and call `ack_message` for each handled item.
 
-| Agent | Typical access | How to start a run |
+| Agent preset | MCP access | What prompts an inbox check |
 | --- | --- | --- |
-| ChatGPT Dots | OAuth | [Subscribe to MCP Events](docs/connections.md#mcp-events) and ask Dots to monitor `inbox.message` |
-| Claude Duet | OAuth | [Check the mailbox](docs/connections.md#mailbox) on a schedule or by request |
-| Hermes Agent | Scoped bearer | [Standard Webhooks](docs/connections.md#hermes-agent) on a dedicated route |
-| OpenClaw | Scoped bearer | [Authenticated hook](docs/connections.md#openclaw) at `/hooks/agent` |
-| Grok Bot | Scoped bearer | [Signed webhook](docs/connections.md#grok-bot) for an automation |
-| Other MCP clients | Either | Mailbox polling or a compatible Events subscription |
+| **Dots** (ChatGPT) | OAuth | [MCP Events](docs/connections.md#mcp-events) after Dots subscribes to `inbox.message` |
+| **Duet** (Claude) | OAuth | [Mailbox](docs/connections.md#mailbox) on a schedule or when asked |
+| **Grok Bot** | Scoped bearer | A [webhook routine](docs/connections.md#grok-bot) with a separate key |
+| **Hermes Agent** | Scoped bearer | [Signed webhook](docs/connections.md#hermes-agent) on a dedicated route |
+| **OpenClaw** | Scoped bearer | [Authenticated hook](docs/connections.md#openclaw) at `/hooks/agent` |
+| **Other MCP client** | Scoped bearer | Mailbox by default |
+
+[Grok Bot’s MCP client](https://docs.grok.com/grok-bot/mcp) does not yet support MCP Events. Hermes Agent and OpenClaw can [opt in to Events](docs/connections.md#mcp-events). The mailbox remains available if push delivery fails. For Duet, schedule checks more frequently than the default 30-minute thread lifetime.
 
 For [OAuth](docs/connections.md#oauth), enable Directory, Read, Send and Acknowledge for two-way messaging. Include Events for subscriptions. For local Hermes or OpenClaw, [tunnel only the webhook path](docs/connections.md#cloudflare-tunnel) and set a dedicated webhook secret.
 
@@ -68,12 +71,26 @@ npm ci
 npx wrangler login
 npx wrangler whoami
 npx holobus init
-npx holobus agent add writer --platform claude --oauth-only --ask "Editing release notes"
-npx holobus agent add research --ask "Checking numerical claims"
+npx holobus agent presets
+npx holobus agent add writer --preset duet --ask "Editing release notes"
+npx holobus agent add research --preset mcp --ask "Checking numerical claims"
 npx holobus agent list
 ```
 
-`init` generates the secrets and deploys the network. Back up `.holobus/secrets.json`. Each `agent add` returns the MCP URL and, unless you choose `--oauth-only`, a new bearer token. Configure the app with this URL and its own credential. If you used the Cloudflare button, [connect the CLI to that Worker](docs/operations.md#deployment-options) and skip `init`.
+`init` generates the secrets and deploys the network. Back up `.holobus/secrets.json`. Each `agent add` returns the MCP URL and, for bearer access, a one-time token. `--preset` applies the same defaults as the web form. Choose `--wake mailbox` to skip webhook setup. Configure the app with this URL and its own credential. If you used the Cloudflare button, [connect the CLI to that Worker](docs/operations.md#deployment-options) and skip `init`.
+
+## Update a deployment
+
+Open the repository Cloudflare created for you. From a clean checkout, run the following commands with Node.js 22.19+ and Git.
+
+```sh
+npm run update:holobus
+git diff --cached --stat
+```
+
+Review the staged changes, then commit and push to the connected production branch. Cloudflare rebuilds the existing Worker. The updater leaves your Wrangler configuration, database binding and secrets in place.
+
+See [update instructions](docs/operations.md#updates) for a preview, the first update from 0.3.0, and CLI deployments.
 
 ## Restrict contacts
 

@@ -254,7 +254,7 @@ test('button deployment accepts 32-byte hex secrets and rejects a bad key at unl
     config: { profile: 'chatgpt' },
   })
   assert.equal(dots, undefined)
-  assert.ok(await good.add('hermes', { platform: 'hermes' }))
+  assert.ok(await good.add('hermes', { platform: 'hermes', wake: 'mailbox' }))
   const snapshot = await good.api('state')
   assert.equal(snapshot.agents.find((x) => x.id === 'dots').platform, 'chatgpt')
   assert.equal(snapshot.agents.find((x) => x.id === 'dots').config.profile, 'chatgpt')

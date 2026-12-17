@@ -112,16 +112,30 @@ export function configure(wake: string, input: Row, previous: Row = {}): Row {
     }
     return { urls, profile }
   }
+  check(input.url, 'Enter a webhook URL or choose Mailbox')
   const url = callback(input.url)
-  if (!input.secret) check(url.href === previous.url, 'Provide a secret for the new destination')
-  const secret = str(input.secret || previous.secret, 512)
+  if (wake === 'hermes' && url.pathname === '/') url.pathname = '/webhooks/holobus'
+  if (wake === 'openclaw' && url.pathname === '/') url.pathname = '/hooks/agent'
+  if (!input.secret) {
+    check(previous.secret, 'Enter a webhook key or choose Mailbox')
+    check(url.href === previous.url, 'Provide a secret for the new destination')
+    check(
+      wake !== 'grok' || !input.format || input.format === previous.format,
+      'Provide a new key when changing the Grok webhook type',
+    )
+  }
+  let secret = str(input.secret || previous.secret, 512)
+  const format = input.format ?? previous.format
+  if (wake === 'grok' && format === 'routine') {
+    secret = secret.trim().replace(/^(?:Authorization:\s*)?Bearer\s+/i, '')
+    check(!secret.startsWith('whsec_'), 'Select Grok automation for a whsec_ signing secret')
+  }
   check(
-    secret.length >= 16 && !/[^!-~]/.test(secret),
+    secret.length >= 16 && !/[^!-~]/.test(secret) && !secret.startsWith('hb_'),
     'Expected a dedicated webhook secret (16+ printable characters)',
   )
   if (wake === 'hermes') standardKey(secret)
   if (wake === 'openclaw') {
-    if (url.pathname === '/') url.pathname = '/hooks/agent'
     check(url.pathname === '/hooks/agent', 'OpenClaw requires /hooks/agent')
     return {
       url: url.href,
@@ -130,7 +144,12 @@ export function configure(wake: string, input: Row, previous: Row = {}): Row {
     }
   }
   if (wake === 'grok') {
-    if (secret.startsWith('whsec_') && input.format !== 'custom') {
+    check(
+      format === undefined || ['routine', 'standard', 'custom', 'auto'].includes(format),
+      'Unknown Grok webhook type',
+    )
+    if (format === 'routine') return { url: url.href, secret, format }
+    if (format === 'standard' || (secret.startsWith('whsec_') && format !== 'custom')) {
       standardKey(secret)
       return { url: url.href, secret, format: 'standard' }
     }
@@ -207,6 +226,8 @@ export async function prepare(
     (adapter === 'grok' && config.format === 'standard')
   ) {
     Object.assign(headers, await standard(config.secret, id, body))
+  } else if (adapter === 'grok' && config.format === 'routine') {
+    headers.Authorization = 'Bearer ' + config.secret
   } else if (adapter === 'openclaw') {
     headers[config.header] = (config.header === 'Authorization' ? 'Bearer ' : '') + config.secret
     body = JSON.stringify({ message: body, deliver: false })

@@ -2,7 +2,7 @@
 
 [Holobus](../README.md) / Operations
 
-[Deployment](#deployment-options) · [Local development](#local-development) · [Encryption](#storage-and-keys) · [Callbacks](#callback-safety) · [Troubleshooting](#troubleshooting)
+[Deployment](#deployment-options) · [Updates](#updates) · [Local development](#local-development) · [Encryption](#storage-and-keys) · [Callbacks](#callback-safety) · [Troubleshooting](#troubleshooting)
 
 ## Deployment options
 
@@ -30,12 +30,57 @@ Run only the first command to inspect files without creating remote resources. R
 
 - `init` copies the Worker, UI, migrations and Wrangler configuration into `.holobus/`. It generates a unique name and independent owner and storage secrets. Back up `.holobus/secrets.json` securely.
 - To choose a name, pass `--name <worker-name>` on first setup. Use an unused name to avoid replacing another Worker. To use a dedicated empty D1 database, pass `--database-id <uuid>`.
-- `deploy` operates on the **scaffold**. It creates D1 if needed, applies migrations and deploys the Worker with secrets. Running `init` again preserves existing source files and keys. For future upgrades, explicitly copy the changed source into the scaffold and merge configuration changes.
+- `deploy` operates on the **scaffold**. It creates D1 if needed, applies migrations and deploys the Worker with secrets. Running `init` again preserves existing source files and keys. See [updates](#updates) for later changes.
 - `dashboard` prints the origin and owner token in the terminal. Keep that output private. Your agents need only their own credentials and the `/mcp` endpoint.
 
 ### Custom domains
 
 Configure a dedicated HTTPS hostname in the Worker’s **Settings → Domains & Routes**. Set `HOLOBUS_URL` to the origin without `/mcp`. Use the same origin for setup, OAuth and all agents. OAuth tokens are bound to the MCP resource, so authorize again after changing the hostname. No shared Holobus endpoint or domain is required.
+
+## Updates
+
+### Cloudflare button deployments
+
+Use **the repository Cloudflare created in your account**. Find it under your Worker’s build settings. The deploy button creates a separate copy, so a change to the Holobus source does not automatically reach your Worker. Pushing to the [connected production branch](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/) triggers a new build when automatic deployments are enabled.
+
+Start from a clean, up-to-date checkout of that branch. You need Git and Node.js 22.19+ for the updater. It requires no Cloudflare credentials, new Worker or npm install.
+
+```sh
+npm run update:holobus -- --check
+npm run update:holobus
+git diff --cached --stat
+git diff --cached
+```
+
+The preview checks whether the patch applies. The second command stages the changes for review. Both fetch the public Holobus repository. They work even if your copy has a different Git history. The updater compares the installed package version with the version on Holobus `main`, applies the changes between the two versions and leaves local deployment files alone. It never commits, pushes or calls Cloudflare.
+
+Review the patch, especially new SQL migrations. Keep the original `STORAGE_KEY` and back up the database before a schema change. To accept the update, commit and push, or open a pull request if the branch is protected.
+
+```sh
+git commit -m "Update Holobus"
+git push
+```
+
+Check the latest build in Cloudflare. The `npm run deploy` command applies pending migrations to the bound database. After deployment, open **Settings** to see the installed version. Existing agents retain their credentials and wake configuration. To change one, open **Setup → Edit agent**.
+
+The updater stops on conflicting edits, unknown versions, changed deployment templates or modified historical migrations. In these cases compare the release changes manually, preserving your own Wrangler settings and D1 ID. A Worker rollback alone cannot undo a database migration.
+
+### First update from 0.3.0
+
+This version predates the update command. From **inside your own deployment checkout**, get the updater in a separate directory and run it against the current directory.
+
+```sh
+git clone --depth 1 https://github.com/maxjb-xyz/holobus.git ../holobus-updater
+node ../holobus-updater/scripts/update.mjs --check
+node ../holobus-updater/scripts/update.mjs
+git diff --cached --stat
+```
+
+Review, commit and push as above. Future updates use `npm run update:holobus` directly in your deployment checkout.
+
+### CLI deployments
+
+`holobus init` creates an independent local scaffold under `.holobus/`. Update the checkout, run `npm ci`, then integrate the new `worker/` and `dashboard/` sources into the scaffold, including any new migrations. Compare the Wrangler templates and retain the scaffold’s Worker name, D1 ID and secrets. Run `npx holobus deploy` from the original initialization directory. The repository updater never writes into `.holobus/`.
 
 ## Local development
 
@@ -51,7 +96,7 @@ The dev command creates a gitignored `.dev.vars` on first use, applies local mig
 | Check | What it runs |
 | --- | --- |
 | `npm run check` | TypeScript and JavaScript syntax checks |
-| `npm test` | Miniflare, real D1 migrations, the official MCP SDK, CLI, OAuth, delivery, guardrails, encryption and simulated DNS and receivers |
+| `npm test` | Miniflare, real D1 migrations, the official MCP SDK, CLI, update safety, OAuth, delivery, guardrails, encryption and simulated DNS and receivers |
 | `npm run test:browser` | Local headless browser tests of setup, tokens, permissions, closed-tab messaging, responsive layouts and OAuth |
 | `npm run test:deploy` | A fresh CLI scaffold, Wrangler local D1, a dry-run deploy and an HTTP round trip against the local Worker |
 | `npm run build` | Wrangler dry run |

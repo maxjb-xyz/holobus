@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { spawnSync } from 'node:child_process'
 import { generate, seal, open } from './crypto.mjs'
+import { connectorFor, platforms, recommended } from '../dashboard/presets.js'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const dir = resolve('.holobus')
@@ -19,10 +20,12 @@ const help = `Holobus · a private MCP bus on your Cloudflare account
   holobus deploy
   holobus relay                             Run the optional pinned webhook relay
   holobus agent add <name> [--wake mailbox|events|grok|hermes|openclaw]
-     [--role "specialty"] [--ask "when to delegate"] [--oauth-only]
-     [--platform mcp|chatgpt|claude|hermes|openclaw|grok]
+     [--role "specialty"] [--ask "when to delegate"] [--oauth-only | --bearer]
+     [--preset dots|duet|grok-bot|hermes|openclaw|mcp]
      [--profile sep|chatgpt] [--url https://endpoint/path] [--scopes "read ack"]
+     [--format routine|standard|custom]
      [--only a,b | --except a,b | --none]
+  holobus agent presets                      Show connection defaults and how agents read mail
   holobus agent list
   holobus agent rotate|revoke|enable|disable <name>
   holobus contacts <name> [--all | --only a,b | --except a,b | --none]
@@ -31,7 +34,8 @@ const help = `Holobus · a private MCP bus on your Cloudflare account
 
 New agents can message all current and future agents by default.
 Contacts apply in both directions. Each agent’s restrictions stay in effect.
-Use HOLOBUS_WAKE_SECRET for webhook credentials, HOLOBUS_KEY for seal/open.
+--preset chooses authentication and wake settings. Override with --wake mailbox
+to skip webhook setup. Set HOLOBUS_WAKE_SECRET for a webhook, HOLOBUS_KEY for seal/open.
 Run from the initialization directory, or set HOLOBUS_URL and HOLOBUS_ADMIN_TOKEN.`
 
 function wrangler(...args) {
@@ -137,6 +141,7 @@ async function admin(action, body) {
 async function main() {
   const strings = [
     'name',
+    'preset',
     'platform',
     'only',
     'except',
@@ -162,6 +167,7 @@ async function main() {
     options: {
       ...Object.fromEntries(strings.map((s) => [s, { type: 'string' }])),
       'oauth-only': { type: 'boolean' },
+      bearer: { type: 'boolean' },
       all: { type: 'boolean' },
       none: { type: 'boolean' },
       scaffold: { type: 'boolean' },
@@ -196,6 +202,17 @@ async function main() {
     if (!agent) throw new Error('Unknown agent')
     return output(agent.contacts)
   }
+  if (cmd === 'agent' && sub === 'presets')
+    return output(
+      Object.values(platforms).map(({ preset, name, host, auth, wake }) => ({
+        preset,
+        name,
+        host,
+        auth,
+        wake,
+        retrieval: 'read_inbox',
+      })),
+    )
   if (cmd === 'agent' && sub === 'list') return output((await admin('state')).agents)
   if (
     cmd === 'agent' &&
@@ -203,21 +220,32 @@ async function main() {
     !rest.length &&
     ['add', 'rotate', 'revoke', 'disable', 'enable'].includes(sub)
   ) {
-    const { wake = 'mailbox', url, host, header, prefix, encoding, role, ask, scopes } = opt
+    if (opt['oauth-only'] && opt.bearer) throw new Error('Choose --oauth-only or --bearer.')
+    if (opt.platform !== undefined && opt.preset !== undefined)
+      throw new Error('Choose one preset with --preset.')
+    const selectedPreset = opt.preset ?? opt.platform
+    const platform = connectorFor(selectedPreset)
+    if (selectedPreset !== undefined && !platform)
+      throw new Error('Unknown preset. Run holobus agent presets to list the choices.')
+    const { url, host, header, prefix, encoding, role, ask, scopes } = opt
+    const preset = platform && recommended(platform)
+    const wake = opt.wake ?? preset?.wake ?? 'mailbox'
+    const bearer = opt['oauth-only'] ? false : (opt.bearer ?? preset?.auth !== 'oauth')
+    const hook = sub === 'add' && ['grok', 'hermes', 'openclaw'].includes(wake)
+    if (hook && (!url || !process.env.HOLOBUS_WAKE_SECRET))
+      throw new Error('Set --url and HOLOBUS_WAKE_SECRET for the webhook or choose --wake mailbox.')
+    if (sub === 'add' && !bearer && scopes)
+      throw new Error('OAuth scopes are chosen during consent. Use --bearer for --scopes.')
     return output(
       await admin(sub, {
         id,
         contacts,
-        platform:
-          opt.platform ??
-          (wake === 'mailbox' && ['chatgpt', 'claude', 'grok', 'hermes', 'openclaw'].includes(id)
-            ? id
-            : undefined),
+        platform,
         wake,
         role,
         ask_when: ask,
         scopes,
-        static: !opt['oauth-only'],
+        static: bearer,
         config: {
           url,
           host,
@@ -226,7 +254,7 @@ async function main() {
           header,
           prefix,
           encoding,
-          secret: process.env.HOLOBUS_WAKE_SECRET,
+          secret: hook ? process.env.HOLOBUS_WAKE_SECRET : undefined,
         },
       }),
     )
