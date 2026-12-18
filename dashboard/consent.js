@@ -15,7 +15,7 @@ import {
   platformNames,
   receiverFields,
 } from './ui.js'
-import { platforms, oauthDefaults } from './presets.js'
+import { platforms, oauthDefaults, dotsCallbackHost } from './presets.js'
 
 const actions = {
   directory: 'See contacts',
@@ -65,7 +65,7 @@ export function showConsent(root, info, approve) {
           <fieldset hidden id="events-option">
             ${field('Approved Events URL <span>Optional</span>', 'eventsUrl', '', 'type="url" autocomplete="off" spellcheck="false" placeholder="https://…"')}
           </fieldset>
-          <label hidden class="check" id="link-option"><input type="checkbox" name="link" checked>Allow one verified callback on chatgpt.com or api.openai.com</label>
+          <label hidden class="check" id="link-option"><input type="checkbox" name="link" checked>Allow verified Dots callbacks on ${dotsCallbackHost}</label>
         </div>
       </details>
       ${ownerField()}${error}
@@ -96,7 +96,10 @@ export function showConsent(root, info, approve) {
     const eventsScope = form.querySelector('[name=scopes][value=events]')
     if (eventsScope) eventsScope.disabled = direct && hook.checked
     const canLink =
-      !existing && events && !eventsUrl.value.trim() && app === 'chatgpt' && info.canLinkEvents
+      events &&
+      app === 'chatgpt' &&
+      info.canLinkEvents &&
+      (existing ? existing.canLinkEvents : !eventsUrl.value.trim())
     $('#link-option').hidden = !canLink
     $('#connect-intro').innerHTML = existing
       ? `Use <strong>${esc(existing.id)}</strong> with its current inbox, contacts and settings.`
@@ -110,13 +113,13 @@ export function showConsent(root, info, approve) {
       wake =
         'Use your dedicated webhook for wake notifications. Only message IDs and routing information are sent.'
     if (events) {
-      if (eventsUrl.value.trim()) wake = 'Allow subscriptions at the exact HTTPS address you entered.'
+      if (!existing && eventsUrl.value.trim())
+        wake = 'Allow subscriptions at the exact HTTPS address you entered.'
       else if (canLink && link.checked)
-        wake =
-          'Link one verified OpenAI callback when Dots subscribes. Wake notifications carry IDs only.'
+        wake = 'Verify each Dots subscription with OpenAI. Wake notifications carry IDs only.'
       else wake = 'Use the inbox now. Approve the Events URL here or in Holobus before subscribing.'
     }
-    if (existing) {
+    if (existing && !(canLink && link.checked)) {
       wake = 'Keep the existing wake method (' + wakes[existing.wake] + ').'
       if (existing.wake === 'events' && !events) wake += ' This grant cannot subscribe.'
     }
@@ -221,7 +224,7 @@ export function showConsent(root, info, approve) {
     alert.textContent = ''
     try {
       const body = existing
-        ? { agent: existing.id, scope }
+        ? { agent: existing.id, scope, linkEvents: !$('#link-option').hidden && link.checked }
         : {
             enroll: {
               id: agent.value,

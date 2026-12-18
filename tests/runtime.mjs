@@ -74,7 +74,10 @@ export async function boot({
         if (relay) return relay.receive(url.href, body)
         const data = JSON.parse(body)
         deliveries.push({ url: url.href, headers: Object.fromEntries(req.headers), data, body })
-        if (data.challenge && onChallenge) await onChallenge()
+        if (data.challenge && onChallenge) {
+          const response = await onChallenge(url)
+          if (response instanceof Response) return response
+        }
         if (url.pathname === '/first-fails' && deliveries.filter((d) => d.url === url.href).length === 1)
           return new Response(null, { status: 413 })
         if (url.pathname === '/redirect') return Response.redirect('https://forbidden.example.org/')

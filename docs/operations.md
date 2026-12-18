@@ -142,7 +142,7 @@ Valid owner credentials bypass the failure budget. Throttled requests receive HT
 
 ## Callback safety
 
-Webhook and MCP Events destinations must use a public HTTPS DNS hostname on port 443. [Local OAuth redirects](connections.md#oauth) are only browser returns. The Worker rejects literal IPs and redirects. It checks public A and AAAA answers via Cloudflare DNS on each attempt and uses public fetch routing. It caps wake payloads and verification responses at 256 KiB and discards ordinary response bodies. Events also require a signed verification challenge. Most callbacks require an exact URL entered by the owner. A new [Dots connection](connections.md#subscribe-and-renew) can authorize its original grant to pin one verified first-party URL during its first subscription. Later URLs require manual approval.
+Webhook and MCP Events destinations must use a public HTTPS DNS hostname on port 443. [Local OAuth redirects](connections.md#oauth) are only browser returns. The Worker rejects literal IPs and redirects. It checks public A and AAAA answers via Cloudflare DNS on each attempt and uses public fetch routing. It caps wake payloads and verification responses at 256 KiB and discards ordinary response bodies. Events also require a signed verification challenge. The owner enters exact URLs for manual callbacks. A [Dots connection](connections.md#subscribe-and-renew) can authorize one OAuth grant to verify new task URLs on the exact connector host. Each subscription retains its own encrypted destination. An optional relay must still allow the exact target.
 
 ### Optional IP-pinned relay
 
@@ -177,7 +177,22 @@ Open **Activity** only when you need to investigate. It includes the latest 100 
 | A wake is `coalesced` | Another wake covers the same burst. The recipient should drain its inbox. |
 | A wake is `delivered` with no outcome | The endpoint accepted the request. Check that the triggered run can use `read_inbox` and `ack_message`. |
 | A wake is `failed` | Check the path, receiver secret, public DNS and lease. Check the mailbox manually while fixing the receiver. |
-| An Events subscription is rejected | Verify the exact URL under **Setup → Edit agent**, including the query string. Check challenge handling and retry. |
+| Dots reports an error while saving a watch | [Check the subscription result](#dots-cannot-save-a-watch) from Dots. |
+| A manual Events subscription is rejected | Verify the exact URL under **Setup → Edit agent**, including the query string. Check challenge handling and retry. |
 | A storage key error appears | Restore the original Worker secret and matching scaffold. |
 
 Never paste owner tokens, bearer tokens, signing secrets or private callback URLs into issues.
+
+### Dots cannot save a watch
+
+Ask Dots to call `read_inbox({"limit":1})` and report only [`event_status`](protocol.md#subscription-status). An inbox read can succeed even if the task failed to save.
+
+- **`permitted: false` or no Events status.** Confirm the agent uses MCP Events. Reconnect the same agent through OAuth with Events checked.
+- **`-32024` or `approval_required`.** Check the error message. For an older connection, update Holobus and ask Dots to create the watch again. If approval still blocks the request, reconnect the same Dots inbox with automatic verification enabled. A manually entered callback list always takes precedence. If you pasted a temporary Dots callback, clear it in **Setup → Edit agent** before reconnecting.
+- **`-32015`.** Verification failed. Check the reported reason and callback HTTP status, if available. A webhook must return a successful JSON response with the matching challenge.
+- **A recent success with an active lease.** The Worker accepted the subscription. Confirm that the task appears in Dots. If the task failed and the client sent cleanup, the lease can already be gone.
+- **No matching attempt.** Check the time in UTC, connector permissions and app task settings. Holobus cannot see a failure inside the task service before it contacts the Worker.
+
+**Upgrades from 0.4.x.** Holobus can recover an already blocked Dots login on the next successful challenge. It checks for a recorded rejection on `connectors.api.openai.com` before the 0.5.0 consent option shipped, one owner-approved OAuth grant, only recognized ChatGPT returns, and an empty callback list. Another sign-in, a prior successful subscription or a revoked agent prevents automatic recovery. Existing manual restrictions stay in place.
+
+For support, share the time, Holobus request ID, HTTP status, RPC code and reason. Keep callback paths, query strings and credentials private.

@@ -224,7 +224,7 @@ test('ChatGPT profile advertises events and waits for owner to approve discovere
   assert.equal((await bus.rpc(bot, 'events/subscribe', params)).error.code, -32024)
   assert.equal(bus.deliveries.length, 0)
   const state = await bus.api('state')
-  assert.equal(state.audit[0].target, 'callback.example.org')
+  assert.equal(state.audit.find((a) => a.action === 'events.host').target, 'callback.example.org')
   assert.ok(!JSON.stringify(state).includes('private-path'))
   assert.equal((await bus.api('callback', { id: 'dot' })).url, params.delivery.url)
   await bus.api('edit', {

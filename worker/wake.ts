@@ -18,6 +18,7 @@ import {
   type Write,
 } from './core.ts'
 import type { ProtectedStore } from './storage.ts'
+import { activeEventGrant, dotsTarget } from './dots.ts'
 import { wrapWake } from './relay-wire.js'
 
 export const eventName = 'inbox.message'
@@ -275,13 +276,24 @@ async function post(
   })
 }
 
+// A callback body is untrusted and may contain credentials. Only propagate
+// the status and a protocol reason, never a receiver response or exception.
+export class VerificationError extends Fault {
+  data: { reason: string; callback_http_status?: number }
+  constructor(profile: string, status: number | undefined, timeout: boolean) {
+    super('Callback verification failed', 400, profile === 'chatgpt' ? -32015 : -32027)
+    this.data = { reason: timeout ? 'timeout' : 'challenge_failed', callback_http_status: status }
+  }
+}
+
 export async function events(
   db: ProtectedStore,
   agent: Agent,
   method: string,
   p: Row,
   write: Write,
-  family?: string,
+  family: string | undefined,
+  canRecover: (family: string) => Promise<boolean>,
 ) {
   check(agent.wake === 'events', 'Enable Events for this connection', 403)
   if (method === 'events/list') return { resultType: 'complete', events: [descriptor] }
@@ -307,19 +319,12 @@ export async function events(
       check(current?.config === agent.config, 'Connection changed, retry subscription', 403, -32024)
       return task()
     })
-  // A fresh Dots connection may register one first-party destination if the
-  // owner approved it. Only the original OAuth grant can perform this step.
-  // The rest of the checks (public DNS, signature challenge, no redirects,
-  // rate limit and revalidation under the writer lock) are unchanged.
-  const link =
-    method === 'events/subscribe' &&
-    agent.platform === 'chatgpt' &&
-    config.profile === 'chatgpt' &&
-    !config.urls?.length &&
-    config.eventGrant &&
-    family &&
-    ['chatgpt.com', 'api.openai.com'].includes(url.hostname) &&
-    config.eventGrant === (await digest(family))
+  // Each Dots watch uses its own URL. Keep an exact, encrypted destination
+  // per subscription. Never turn the first watch into a permanent URL rule.
+  const eligible = family && dotsTarget(agent, config, url)
+  const recover =
+    eligible && !config.eventGrant && method === 'events/subscribe' && (await canRecover(family))
+  const link = eligible && (recover || config.eventGrant === (await digest(family)))
   if (method === 'events/subscribe' && !link && !config.urls?.includes(url.href)) {
     return mutate(async () => {
       // Never log callback paths, query parameters or signing keys. Only the owner
@@ -343,6 +348,8 @@ export async function events(
   }
   const id = 'sub_' + (await digest(JSON.stringify([agent.id, url.href, eventName, {}])))
   if (method === 'events/unsubscribe') {
+    // Cleanup of a rejected attempt must be harmless to other grants.
+    if (config.eventGrant && !link) return { resultType: 'complete' }
     return mutate(async () => {
       await db.batch([
         db.sql('DELETE FROM subscriptions WHERE id=? AND agent=?', id, agent.id),
@@ -374,6 +381,7 @@ export async function events(
     return (await db.audit(agent.id, 'events.verify', id).run()).meta.last_row_id
   })
   if (verification !== null) {
+    let status: number | undefined
     const challenge = random()
     try {
       const res = await post(
@@ -389,17 +397,15 @@ export async function events(
         ),
       )
       check(res, 'Verification failed')
+      status = res.status
       const echo = JSON.parse(await limited(res))
       check(
         res.ok && typeof echo.challenge === 'string' && (await equalSecret(echo.challenge, challenge)),
         'Verification failed',
       )
-    } catch {
-      throw new Fault(
-        'Callback verification failed',
-        400,
-        config.profile === 'chatgpt' ? -32015 : -32027,
-      )
+    } catch (err) {
+      const timeout = err instanceof Error && err.name === 'TimeoutError'
+      throw new VerificationError(config.profile, status, timeout)
     }
   }
   return mutate(async () => {
@@ -428,14 +434,19 @@ export async function events(
     check(active!.n < 4, 'Too many subscriptions', 429)
     const expires = Date.now() + ttl
     const pin = []
-    if (link) {
-      const locked = configure('events', { profile: config.profile, urls: [url.href] })
+    if (recover) {
+      check(await canRecover(family), 'Connection changed, retry subscription', 403, -32024)
+      const linked = { ...config, eventGrant: await digest(family) }
       pin.push(
         db.sql(
           'UPDATE agents SET config=? WHERE id=?',
-          await db.seal('agents.config', agent.id, JSON.stringify(locked)),
+          await db.seal('agents.config', agent.id, JSON.stringify(linked)),
           agent.id,
         ),
+      )
+    }
+    if (link && verification !== null) {
+      pin.push(
         db.sql('DELETE FROM callback_requests WHERE agent=?', agent.id),
         db.audit(agent.id, 'events.link', url.hostname),
       )
@@ -540,7 +551,7 @@ export async function settleBursts(db: Store) {
 
 export async function deliver(db: ProtectedStore, id: string) {
   const row = await db.one(
-    `SELECT d.*,a.config,a.enabled,a.wake,m.thread_id,m.sender,m.created,t.needs_human,t.expires_at,
+    `SELECT d.*,a.config,a.enabled,a.wake,a.platform,m.thread_id,m.sender,m.created,t.needs_human,t.expires_at,
     s.expires,s.url,s.secret,i.outcome,
     EXISTS(SELECT 1 FROM routes WHERE src=m.sender AND dst=d.recipient) AS allowed
     FROM deliveries d JOIN agents a ON a.id=d.recipient
@@ -577,7 +588,11 @@ export async function deliver(db: ProtectedStore, id: string) {
         }
       : agentConfig
     const pointer = { thread_id: row.thread_id, message_id: row.message_id, sender_id: row.sender }
-    if (row.subscription && !agentConfig.urls?.includes(config.url)) {
+    const linked =
+      row.subscription &&
+      agentConfig.eventGrant &&
+      dotsTarget({ platform: row.platform, wake: row.wake }, agentConfig, callback(config.url))
+    if (row.subscription && !linked && !agentConfig.urls?.includes(config.url)) {
       await db.sql(update, 'cancelled', null, 0, 0, id).run()
       return
     }
@@ -598,6 +613,7 @@ export async function deliver(db: ProtectedStore, id: string) {
         latest.status === 'pending' &&
         row.expires_at > Date.now() &&
         latest.config === row.config &&
+        (!linked || (await activeEventGrant(db, row.recipient, agentConfig.eventGrant))) &&
         (!row.subscription ||
           (latest.expires > Date.now() &&
             (await equalSecret(

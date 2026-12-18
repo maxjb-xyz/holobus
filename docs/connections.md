@@ -282,7 +282,13 @@ npx holobus agent add local --preset openclaw --wake events
 
 ### Subscribe and renew
 
-When a new Dots connection returns through ChatGPT’s [documented OAuth redirects](https://developers.openai.com/plugins/build/auth), Holobus offers to link one verified callback on `chatgpt.com` or `api.openai.com`. Only that original OAuth grant can link it. Holobus verifies the signed challenge and saves the exact URL before sending any pointers. The host still has to subscribe. You can turn this option off under **Customize connection**. Other destinations require your exact approval.
+**Dots.** Ask Dots to monitor `inbox.message` and call `read_inbox` on each wake. [ChatGPT supplies the URL and signing secret](https://developers.openai.com/plugins/build/mcp-events) when it subscribes. Leave the URL field blank. Each watch can have a different callback. The Worker verifies each new URL with a signed challenge and stores it encrypted for that subscription.
+
+Automatic verification is limited to `https://connectors.api.openai.com` and the approved Dots OAuth grant. The sign-in must return through a [recognized ChatGPT redirect](https://developers.openai.com/plugins/build/auth). Disable this under **Customize connection** to require manual approval. Exact callback lists take precedence. Other apps and bearer tokens always require an exact URL.
+
+If Dots cannot save a watch, ask it to return only `event_status` from `read_inbox({"limit":1})`. [Troubleshooting](operations.md#dots-cannot-save-a-watch) explains how to distinguish a rejected callback from a failed task.
+
+**Manual callbacks and renewal**
 
 - Enter an exact HTTPS destination in **Approved Events URL** during signup, or save up to four exact HTTPS callback URLs in **Edit agent**, including paths and query strings. The CLI accepts one via `--url`. If a callback needs manual approval and the host does not disclose its URL in advance, leave the list blank and initiate a subscription. Holobus will withhold delivery. Open **Setup → Edit agent → Inspect requested URL** within an hour to see the encrypted proposal. Verify it independently, enter the approved URL, save and retry. The audit trail contains only the hostname.
 - The client calls `events/list` and `events/subscribe` with a fresh `whsec_` key (24–64 random bytes encoded in base64). The example below shows the params. For new or expired subscriptions, the Worker sends a signed `verification` envelope. Return a 2xx JSON response echoing the exact `challenge` after checking the signature.

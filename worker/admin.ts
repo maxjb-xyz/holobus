@@ -51,7 +51,7 @@ export async function snapshot(router: Router) {
       agents.results.map(async ({ contact_default, ...row }: Row) => {
         const { secret, eventGrant, ...config } = await db.config({ id: row.id, config: row.config })
         const contacts = { default: contact_default, rules: exceptions.get(row.id) ?? [] }
-        return { ...row, config, contacts, ...(eventGrant ? { linkPending: true } : {}) }
+        return { ...row, config, contacts, ...(eventGrant ? { dotsLinked: true } : {}) }
       }),
     ),
     threads: threads.results.map((t: Row) => ({ ...t, members: JSON.parse(t.members) })),
@@ -304,10 +304,11 @@ export async function manage(router: Router, action: string, p: Row) {
     const previous = await db.open('agents.config', id, existing.config)
     const current = existing.wake === wake ? JSON.parse(previous) : {}
     const next = configure(wake, p.config || {}, current)
-    // A profile edit alone must not reset an owner's pending Dots approval.
+    // A profile edit alone must not reset an owner's Dots approval.
     // The grant fingerprint can only come from the sealed record.
     if (
       current.eventGrant &&
+      p.dotsLinked !== false &&
       p.linkPending !== false &&
       platform(p, existing) === 'chatgpt' &&
       next.profile === 'chatgpt' &&

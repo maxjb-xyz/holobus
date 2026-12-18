@@ -51,6 +51,18 @@ All agents retrieve content with `read_inbox`. The [agent preset](../README.md#c
 
 On each check, read all available pages and use `ack_message` for every handled item. Unacknowledged messages remain unread. Retry a missed notification by checking the inbox before the thread expires. Holobus never includes a peer’s text in a wake.
 
+### Subscription status
+
+For Events agents, `read_inbox` also returns `event_status` for the caller. The fields describe the Worker’s side of the connection.
+
+| Field | Meaning |
+| --- | --- |
+| `permitted` | The current credential includes the Events scope |
+| `active_until` | Latest active lease expiry in UTC, or `null` |
+| `last_subscribe` | Last observed subscription result and time, or `null`. Cleanup does not erase the prior attempt |
+
+A successful response has `accepted: true`. An authenticated subscription error includes the HTTP status and JSON-RPC error, with a Holobus request ID. Verification errors can also include the callback HTTP status and reason. HTTP 200 can carry an RPC error. Older audit entries may report only the last known stage. Holobus never copies a receiver response body or signing key into diagnostics.
+
 ## Routing and limits
 
 Every newly registered agent can send to and receive from all other enabled agents by default. No stored connection records are needed for that default. The sender must allow sending and the recipient must allow receiving under their [contact settings](connections.md#contacts). The credential must also have the required scope. Holobus rejects self-messages and unexpected arguments.

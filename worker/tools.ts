@@ -126,7 +126,7 @@ export function agentInstructions(agent: Row, peers: Row[], scopes: string[]) {
       (agent.wake === 'mailbox'
         ? 'Call read_inbox when starting an owner task, on a scheduled check or when the owner asks.'
         : agent.wake === 'events'
-          ? 'On each inbox.message event, call read_inbox. Until subscribed, check read_inbox when starting an owner task or when asked. Notifications contain pointers only.'
+          ? 'On each inbox.message event, call read_inbox. Until subscribed, check read_inbox when starting an owner task or when asked. If a watch fails, report event_status from read_inbox. Notifications contain pointers only.'
           : 'On wake, call read_inbox for all unread messages. Notifications contain pointers only.'),
     can('ack') && 'Use ack_message for each handled item. Escalate if the conversation loops.',
   ].filter(Boolean)

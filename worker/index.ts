@@ -141,6 +141,7 @@ export class Bus extends DurableObject<Env> {
         this.router,
         () => this.publish(),
         (task) => this.serialize(task),
+        this.env,
       )
     const handle = () =>
       dispatch(

@@ -161,13 +161,13 @@ test('an explicit reconnect retains the named inbox, token, contact settings and
   assert.equal((await bus.api('state')).agents.length, 2)
 })
 
-test('Dots can pin one first-party Events URL only after signed verification with its original OAuth grant', async (t) => {
+test('Dots verifies each connector URL with its original OAuth grant and delivers a signed pointer', async (t) => {
   const bus = await boot()
   t.after(bus.close)
   const login = await flow(bus, clients[0])
   const dots = (await grant(login, { enroll: { linkEvents: true } })).access_token
   const pending = (await bus.api('state')).agents[0]
-  assert.equal(pending.linkPending, true)
+  assert.equal(pending.dotsLinked, true)
   assert.ok(!('eventGrant' in pending.config))
   await bus.api('edit', {
     id: 'dots',
@@ -176,30 +176,43 @@ test('Dots can pin one first-party Events URL only after signed verification wit
     wake: 'events',
     config: pending.config,
   })
-  assert.equal((await bus.api('state')).agents[0].linkPending, true)
+  assert.equal((await bus.api('state')).agents[0].dotsLinked, true)
   const extra = (await grant(login, { agent: 'dots', scope: 'directory read events' })).access_token
-  const url = 'https://chatgpt.com/notify/subscription'
+  const url = 'https://connectors.api.openai.com/notify/subscription'
   assert.equal((await subscribe(bus, extra, url)).error.code, -32024)
   assert.equal(
-    (await subscribe(bus, dots, 'https://chatgpt.com.evil.example/notify')).error.code,
+    (await subscribe(bus, dots, 'https://connectors.api.openai.com.evil.example/notify')).error.code,
     -32024,
   )
   assert.equal(bus.deliveries.length, 0)
-  assert.equal((await subscribe(bus, dots, 'https://chatgpt.com/reject')).error.code, -32015)
+  assert.equal(
+    (await subscribe(bus, dots, 'https://connectors.api.openai.com/reject')).error.code,
+    -32015,
+  )
   assert.deepEqual((await bus.api('state')).agents[0].config, { urls: [], profile: 'chatgpt' })
   const registration = await subscribe(bus, dots, url)
   assert.ok(registration.result.id)
   assert.ok(bus.deliveries.at(-1).data.challenge)
   assert.ok(bus.deliveries.at(-1).headers['webhook-signature'])
   const pinned = await bus.api('state')
-  assert.deepEqual(pinned.agents[0].config, { urls: [url], profile: 'chatgpt' })
-  assert.equal(pinned.agents[0].linkPending, undefined)
+  assert.deepEqual(pinned.agents[0].config, { urls: [], profile: 'chatgpt' })
+  assert.equal(pinned.agents[0].dotsLinked, true)
   assert.ok(
     pinned.audit.some(
-      (x) => x.actor === 'dots' && x.action === 'events.link' && x.target === 'chatgpt.com',
+      (x) =>
+        x.actor === 'dots' && x.action === 'events.link' && x.target === 'connectors.api.openai.com',
     ),
   )
-  assert.equal((await subscribe(bus, dots, url + '-other')).error.code, -32024)
+  for (const host of [
+    'chatgpt.com',
+    'api.openai.com',
+    'other.connectors.api.openai.com',
+    'connectors.api.openai.com.',
+  ]) {
+    assert.ok((await subscribe(bus, dots, 'https://' + host + '/any')).error)
+  }
+  assert.equal((await subscribe(bus, extra, url)).error.code, -32024)
+  assert.equal(bus.deliveries.length, 2)
   assert.equal((await subscribe(bus, dots, url)).result.id, registration.result.id)
   const sender = await bus.add('writer')
   const msg = await bus.tool(sender, 'send_message', { to: 'dots', body: 'keep this private' })
@@ -221,7 +234,7 @@ test('self-asserted Dots labels, declined linking, and invalid native callback v
   const real = await flow(bus, clients[0])
   const manual = await grant(real, { enroll: { linkEvents: false, id: 'manual', separate: true } })
   for (const grant of [dots, manual]) {
-    const result = await subscribe(bus, grant.access_token, 'https://chatgpt.com/notify')
+    const result = await subscribe(bus, grant.access_token, 'https://connectors.api.openai.com/notify')
     assert.equal(result.error.code, -32024)
   }
   assert.equal(bus.deliveries.length, 0)
@@ -261,7 +274,7 @@ test('an owner can supply a direct wake or an exact Events URL at sign-in, with 
   const dots = await flow(bus, clients[0])
   const eventsUrl = 'https://receiver.example.org/subscribe'
   const token = (await grant(dots, { enroll: { eventsUrl, linkEvents: true } })).access_token
-  assert.equal((await subscribe(bus, token, 'https://chatgpt.com/any')).error.code, -32024)
+  assert.equal((await subscribe(bus, token, 'https://connectors.api.openai.com/any')).error.code, -32024)
   assert.ok((await subscribe(bus, token, eventsUrl)).result.id)
   const state = await bus.api('state')
   const [g, h, c, d] = state.agents

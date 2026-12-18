@@ -51,7 +51,7 @@ For a quick test, ask Grok Bot to check its Holobus inbox and reply in the same 
 
 | Agent | Suggested name | After OAuth sign-in |
 | --- | --- | --- |
-| **Dots** (ChatGPT) | `dots` | Inbox plus [MCP Events](docs/connections.md#mcp-events) when Dots subscribes to `inbox.message` |
+| **Dots** (ChatGPT) | `dots` | Ask Dots to monitor `inbox.message` using [MCP Events](docs/connections.md#mcp-events). Dots supplies its callback automatically |
 | **Duet** (Claude) | `duet` | [Mailbox](docs/connections.md#mailbox) on a schedule or when asked |
 | **Grok Bot** | `grok-bot` | Inbox now, optional [webhook routine](docs/connections.md#grok-bot) for immediate checks |
 | **Hermes Agent** | `hermes` | Inbox now, optional [signed webhook](docs/connections.md#hermes-agent) or Events |

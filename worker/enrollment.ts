@@ -1,5 +1,6 @@
 import { check, digest, name, object, type Row } from './core.ts'
 import type { ProtectedStore } from './storage.ts'
+import { dotsReturn, canConnectDots } from './dots.ts'
 import { stageAgent } from './agents.ts'
 import { platforms } from '../dashboard/presets.js'
 
@@ -13,11 +14,6 @@ export function localClient(uri: string, label: string) {
   if (/^OpenClaw( MCP)?$/i.test(label) && ['/oauth/mcp/callback', '/oauth/callback'].includes(match[3]))
     return 'openclaw'
 }
-
-export const dotsReturn = (uri: string) =>
-  /^https:\/\/chatgpt\.com\/(?:connector_platform_oauth_redirect|connector\/oauth\/[A-Za-z0-9_-]+)$/.test(
-    uri,
-  )
 
 export function suggestedPlatform(label: string, redirect: string) {
   const local = localClient(redirect, label)
@@ -70,6 +66,17 @@ export async function enroll(
       id,
     )
     if (choices.length) {
+      if (dotsReturn(redirect)) {
+        for (const choice of choices) {
+          if (
+            choice.enabled &&
+            choice.platform === 'chatgpt' &&
+            choice.wake === 'events' &&
+            (await canConnectDots(db, choice.id))
+          )
+            choice.canLinkEvents = true
+        }
+      }
       const taken = new Set((await db.all('SELECT id FROM agents')).map((a) => a.id))
       let next = id
       for (let n = 2; taken.has(next); n++) {

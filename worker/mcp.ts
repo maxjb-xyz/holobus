@@ -1,24 +1,33 @@
-import { authenticate, resourcePath } from './auth.ts'
+import { authenticate, blockedDotsLogin, resourcePath } from './auth.ts'
 import {
   bearer,
   check,
   Fault,
   json,
+  iso,
   object,
   parse,
   str,
   version,
   type Agent,
+  type Env,
   type Row,
   type Write,
+  type Store,
 } from './core.ts'
 import { catalog, Router } from './tools.ts'
-import { events } from './wake.ts'
+import { events, VerificationError } from './wake.ts'
 
 const serverInfo = { name: 'holobus', version }
 const legacy = ['2025-11-25', '2025-06-18', '2025-03-26']
 const modern = '2026-07-28'
-export async function mcp(req: Request, router: Router, changed: () => void, serialize: Write) {
+export async function mcp(
+  req: Request,
+  router: Router,
+  changed: () => void,
+  serialize: Write,
+  env: Env,
+) {
   const db = router.db
   const who = await authenticate(db, req)
   if (!who) return unauthorized(req)
@@ -27,6 +36,7 @@ export async function mcp(req: Request, router: Router, changed: () => void, ser
   if (version && ![...legacy, modern].includes(version))
     return json({ error: 'Unsupported MCP protocol version' }, 400)
   let id: string | number | null = null
+  let subscribing = false
   try {
     const rpc = await parse(req)
     check(rpc.jsonrpc === '2.0' && typeof rpc.method === 'string', 'Invalid Request', 400, -32600)
@@ -34,6 +44,7 @@ export async function mcp(req: Request, router: Router, changed: () => void, ser
       return new Response(null, { status: 202 })
     check(typeof rpc.id === 'string' || Number.isSafeInteger(rpc.id), 'Invalid request ID', 400, -32600)
     id = rpc.id
+    subscribing = rpc.method === 'events/subscribe'
     const method = rpc.method,
       p = object(rpc.params === undefined ? {} : rpc.params)
     const agent = await db.one<Agent>('SELECT * FROM agents WHERE id=?', who.id)
@@ -104,6 +115,13 @@ export async function mcp(req: Request, router: Router, changed: () => void, ser
         const read = tool === 'list_agents' || tool === 'read_inbox'
         const data = await (read ? invoke() : write(invoke))
         if (!read) changed()
+        if (tool === 'read_inbox' && agent?.wake === 'events') {
+          // Keep inbox reads available even if diagnostics cannot be queried.
+          const status = await subscriptionStatus(db, who.id, who.scopes.includes('events')).catch(
+            () => null,
+          )
+          if (status) data.event_status = status
+        }
         return result({
           content: [{ type: 'text', text: JSON.stringify(data) }],
           structuredContent: data,
@@ -119,7 +137,9 @@ export async function mcp(req: Request, router: Router, changed: () => void, ser
     }
     if (method.startsWith('events/')) {
       check(supported, 'Events unavailable', 403, -32024)
-      const data = await events(db, agent!, method, p, write, who.family)
+      const data = await events(db, agent!, method, p, write, who.family, (family) =>
+        blockedDotsLogin(db, env, who.id, family),
+      )
       if (method !== 'events/list') changed()
       return result(data)
     }
@@ -127,20 +147,61 @@ export async function mcp(req: Request, router: Router, changed: () => void, ser
   } catch (err) {
     const e = err instanceof Fault ? err : new Fault('Internal error', 500, -32603)
     const code = e.status === 429 ? -32025 : e.code
-    return json(
-      {
-        jsonrpc: '2.0',
-        id,
-        error: {
-          code,
-          message: e.message,
-          ...([-32027, -32015].includes(code) ? { data: { reason: 'challenge_failed' } } : {}),
-        },
-      },
-      code === -32020 ? 400 : e.status === 413 ? 413 : 200,
-    )
+    const http_status = code === -32020 ? 400 : e.status === 413 ? 413 : 200
+    const error = {
+      code,
+      message: e.message,
+      ...(subscribing
+        ? {
+            data: {
+              request_id: crypto.randomUUID(),
+              ...(e instanceof VerificationError ? e.data : {}),
+            },
+          }
+        : {}),
+    }
+    if (subscribing) {
+      // Capture the exact Holobus error, never the incoming parameters, client
+      // request id, webhook body, callback URL, or any upstream task prompt.
+      try {
+        await db.audit(who.id, 'events.error', JSON.stringify({ http_status, error })).run()
+        changed()
+      } catch {
+        // A diagnostic write must never mask the original RPC error.
+      }
+    }
+    return json({ jsonrpc: '2.0', id, error }, http_status)
   }
 }
+
+// Cleanup can follow a failed task immediately. Report the last subscribe
+// outcome separately from the current lease, so cleanup never hides an error.
+async function subscriptionStatus(db: Store, agent: string, permitted: boolean) {
+  const row = await db.one(
+    `SELECT (SELECT MAX(expires) FROM subscriptions WHERE agent=?1 AND expires>?2) expires,
+       a.created,a.action,a.target FROM (SELECT 1) LEFT JOIN audit a ON a.seq=(
+         SELECT seq FROM audit WHERE actor=?1 AND action IN ('events.subscribe','events.error','events.host','events.verify')
+         ORDER BY seq DESC LIMIT 1)`,
+    agent,
+    Date.now(),
+  )
+  const last =
+    row?.action === 'events.error'
+      ? JSON.parse(row.target)
+      : row?.action === 'events.subscribe'
+        ? { http_status: 200, accepted: true }
+        : row?.action === 'events.host'
+          ? { stage: 'approval_required' }
+          : row?.action === 'events.verify'
+            ? { stage: 'verification_started' }
+            : null
+  return {
+    permitted,
+    active_until: row?.expires ? iso(row.expires) : null,
+    last_subscribe: last ? { at: iso(row!.created), ...last } : null,
+  }
+}
+
 export function unauthorized(req: Request) {
   const challenge = 'Bearer resource_metadata="' + new URL(req.url).origin + resourcePath + '/mcp"'
   return json({ error: 'unauthorized' }, 401, {

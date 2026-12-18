@@ -1,3 +1,6 @@
+// Dots assigns a new destination on this host for each task.
+export const dotsCallbackHost = 'connectors.api.openai.com'
+
 // Shared by the setup form and the owner API, including CLI registrations.
 // Persist the connector key separately from the agent name people recognize.
 export const platforms = {

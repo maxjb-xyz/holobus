@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { boot, admin } from './runtime.mjs'
 import assert from 'node:assert/strict'
@@ -627,6 +628,60 @@ try {
     const bots = (await fresh.api('state')).agents
     assert.equal(bots.find((a) => a.id === 'grok-bot').wake, 'mailbox')
     assert.deepEqual(bots.find((a) => a.id === 'grok-bot-2').config, { url, format: 'routine' })
+    // Reconnect an existing Dots inbox and use the exact host observed in
+    // production. Miniflare intercepts every outbound callback.
+    const dots = await signIn(site, clients[0])
+    await page.goto(dots.authorize)
+    await fill('token', admin)
+    await click('Connect')
+    await page.getByRole('heading', { name: 'Reconnect Dots', exact: true }).waitFor()
+    await page.getByText('Customize connection').click()
+    const approval = page.getByLabel('Allow verified Dots callbacks on connectors.api.openai.com')
+    assert.ok(await approval.isChecked())
+    await approval.uncheck()
+    assert.match(await page.locator('#wake-text').innerText(), /Keep the existing/)
+    await approval.check()
+    await click('Reconnect')
+    await page.waitForURL(clients[0][1] + '*')
+    const grant = await dots.exchange(page.url())
+    const subscribe = async (path) => {
+      const res = await fetch(site + '/mcp', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + grant.access_token, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 3,
+          jsonrpc: '2.0',
+          method: 'events/subscribe',
+          params: {
+            name: 'inbox.message',
+            arguments: {},
+            delivery: {
+              mode: 'webhook',
+              url: 'https://connectors.api.openai.com/' + path,
+              secret: 'whsec_' + randomBytes(32).toString('base64'),
+            },
+          },
+        }),
+      })
+      assert.equal(res.status, 200)
+      return res.json()
+    }
+    const failed = await subscribe('reject')
+    assert.equal(failed.error.code, -32015)
+    assert.ok((await subscribe('verified')).result.id)
+    await page.goto(site)
+    await page.getByText('Manage network', { exact: true }).click()
+    await fill('token', admin)
+    await click('Open Holobus')
+    await page.getByText('Watching inbox', { exact: true }).waitFor()
+    await click('Activity')
+    await click('Changes', box)
+    await box.getByText('Subscription failed').waitFor()
+    await box.getByText('Request ' + failed.error.data.request_id, { exact: true }).waitFor()
+    await viewport(360, 760)
+    await shot('dots-trace')
+    await page.keyboard.press('Escape')
+    await click('Lock Holobus')
   } finally {
     await fresh.close()
   }

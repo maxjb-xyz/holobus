@@ -20,9 +20,10 @@ import {
   type Row,
 } from './core.ts'
 
-import { dotsReturn, enroll, localClient, suggestedPlatform } from './enrollment.ts'
+import { dotsReturn, reconnectDots } from './dots.ts'
+import { enroll, localClient, suggestedPlatform } from './enrollment.ts'
 import type { ProtectedStore } from './storage.ts'
-import { oauthDefaults } from '../dashboard/presets.js'
+import { dotsCallbackHost, oauthDefaults } from '../dashboard/presets.js'
 
 export const resourcePath = '/.well-known/oauth-protected-resource'
 export function metadata(origin: string, path: string) {
@@ -121,6 +122,38 @@ async function clientInfo(db: Store, env: Env, id: string): Promise<Row> {
   const client = await db.one('SELECT * FROM clients WHERE id=?', id)
   check(client, 'invalid_client')
   return { ...client, redirects: JSON.parse(client.redirects) }
+}
+
+// Before 0.5.0 the approval screen had no Dots callback option. Repair only
+// an already-blocked, unambiguous OAuth login from before that option shipped
+// (5f4529d). Later opt-outs also have a blank URL list, so absence of URLs
+// alone is never evidence of consent. A reconnect handles ambiguous cases.
+const explicitLinking = Date.parse('2026-12-17T18:25:14Z')
+export async function blockedDotsLogin(db: Store, env: Env, agent: string, family: string) {
+  const previous = await db.one(
+    `SELECT client FROM credentials WHERE agent=?1 AND family=?2 AND kind='access'
+     AND expires>?3 AND instr(' '||scopes||' ',' events ')>0
+     AND EXISTS (SELECT 1 FROM audit WHERE actor=?1 AND action='events.host'
+                 AND target=?4 AND created<?5)
+     AND (SELECT COUNT(*)=1 AND MAX(created)<?5 FROM audit WHERE actor='owner' AND action='oauth.grant' AND target=?1)
+     AND NOT EXISTS (SELECT 1 FROM audit WHERE actor=?1 AND action IN ('events.link','events.subscribe'))
+     AND NOT EXISTS (SELECT 1 FROM audit WHERE actor='owner' AND target=?1
+                     AND action IN ('events.authorize','disable','revoke'))`,
+    agent,
+    family,
+    Date.now(),
+    dotsCallbackHost,
+    explicitLinking,
+  )
+  if (!previous?.client) return false
+  try {
+    // Check every registered redirect since the original authorization code
+    // can have expired. A DCR label alone is never an identity.
+    const { redirects } = await clientInfo(db, env, previous.client)
+    return redirects.length > 0 && redirects.every((uri: string) => dotsReturn(uri))
+  } catch {
+    return false
+  }
 }
 
 export async function oauth(req: Request, db: ProtectedStore, env: Env, changed?: () => void) {
@@ -231,6 +264,7 @@ export async function oauth(req: Request, db: ProtectedStore, env: Env, changed?
         await db.one('SELECT id FROM agents WHERE enabled=1 AND id=?', agent),
         'Unknown or disabled agent',
       )
+      if (consent.linkEvents === true) await reconnectDots(db, stmts, agent, redirect, scope, family)
     }
     const code = random()
     await db.batch([

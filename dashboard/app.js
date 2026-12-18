@@ -26,7 +26,7 @@ import {
   platformNames,
 } from './ui.js'
 import { showConsent } from './consent.js'
-import { platforms, recommended, tokenScopes, wakeDefaults } from './presets.js'
+import { platforms, recommended, tokenScopes, wakeDefaults, dotsCallbackHost } from './presets.js'
 
 const app = $('#app'),
   dialog = $('dialog')
@@ -40,11 +40,13 @@ const status = (a) =>
     ? 'Disabled'
     : !a.scopes && !a.grants
       ? 'Needs authorization'
-      : a.last_seen
-        ? 'Last used ' + age(a.last_seen).toLowerCase()
-        : a.grants
-          ? 'Authorized'
-          : 'Not used yet'
+      : a.lease > Date.now()
+        ? 'Watching inbox'
+        : a.last_seen
+          ? 'Last used ' + age(a.last_seen).toLowerCase()
+          : a.grants
+            ? 'Authorized'
+            : 'Not used yet'
 let token = '',
   state,
   session,
@@ -373,6 +375,8 @@ function inboxInstructions(a) {
       ? 'Ask Duet to call read_inbox on a schedule shorter than 30 minutes, or ask it to check now. Routine check-ins can miss expiring messages.'
       : 'Schedule read_inbox checks less than 30 minutes apart, or ask the agent to check now.'
   if (a.wake === 'events') {
+    if (a.platform === 'chatgpt' && a.dotsLinked)
+      return 'Ask Dots to monitor inbox.message and call read_inbox on each wake. Dots supplies its own callback. To check the subscription, ask for event_status from read_inbox.'
     const subscribe = {
       chatgpt: 'Ask Dots to monitor inbox.message',
       hermes: 'Enable experimental Events for Holobus in Hermes Agent and subscribe to inbox.message',
@@ -564,7 +568,7 @@ function wakeFields(data, editing = false) {
         ) +
         `<label>Approved callback URLs<textarea name="urls" placeholder="https://events.example.com/hooks/inbox" spellcheck="false">${esc((c.urls || []).join('\n'))}</textarea></label>
     <p class="hint">Allow up to four exact HTTPS URLs, one per line. Other URLs require approval.</p>
-    ${request && data.linkPending ? '<label class="check"><input type="checkbox" name="linkPending" checked>Allow the original Dots sign-in to link one verified callback on chatgpt.com or api.openai.com if the list is empty.</label>' : ''}
+    ${request && data.dotsLinked ? '<label class="check"><input type="checkbox" name="dotsLinked" checked>Allow this Dots sign-in to verify each callback on ' + dotsCallbackHost + '. Entering an exact URL above disables automatic linking.</label>' : ''}
     ${editing && (data.scopes || !data.grants || !same) && !data.scopes?.split(' ').includes('events') ? note('key-round', data.scopes ? 'Rotate the bearer token with Events enabled, then update the agent’s connection.' : 'Authorize the agent with Events enabled to let it subscribe.') : ''}
     ${request ? small('eye', 'Inspect requested URL', 'inspect', data.id) + '<div id="requested"></div>' : ''}${tip}`
       return
@@ -718,6 +722,25 @@ const reasons = {
   escalated: 'A recipient escalated a message.',
   route_review: 'You requested approval for this contact.',
 }
+function subscriptionFailure(item) {
+  try {
+    const { http_status, error } = JSON.parse(item.target)
+    const callback = error.data?.callback_http_status
+    const detail = [
+      item.actor,
+      'HTTP ' + http_status,
+      'JSON-RPC ' + error.code,
+      callback && 'Callback HTTP ' + callback,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return `<div class="line"><div class="row"><b>Subscription failed</b><small>${date(item.created)}</small></div>
+      <div>${esc(error.message)}</div><small>${esc(detail)}</small>
+      <small>Request ${esc(error.data.request_id)}</small></div>`
+  } catch {
+    return '<div class="line">Subscription failed</div>'
+  }
+}
 function activity(tab = 'threads') {
   const tabs = { threads: 'Conversations', deliveries: 'Deliveries', audit: 'Changes' }
   const controls = `<div class="tabs">${Object.entries(tabs)
@@ -725,6 +748,7 @@ function activity(tab = 'threads') {
     .join('')}</div>`
   const entries = state[tab]
     .map((item) => {
+      if (tab === 'audit' && item.action === 'events.error') return subscriptionFailure(item)
       if (tab === 'audit')
         return `<div class="line row"><div><b>${esc(item.action)}</b><small>${esc(item.actor)} · ${esc(item.target)}</small></div><small>${date(item.created)}</small></div>`
       const t = item
@@ -1036,7 +1060,7 @@ document.addEventListener('submit', async (e) => {
     const result = await api('/api/' + action, {
       id,
       role: p.role?.trim(),
-      linkPending: form.elements.linkPending?.checked,
+      dotsLinked: form.elements.dotsLinked?.checked,
       platform: p.platform,
       ask_when: p.ask_when?.trim(),
       wake: p.wake,
